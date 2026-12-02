@@ -1,8 +1,15 @@
 # MiniMax Usage Widget — Design
 
 **Date:** 2026-12-02
-**Status:** Ready for approval
+**Status:** Revised — ready for approval
 **Working dir:** `C:\Users\jezre\Documents\proj\mini-widget`
+
+**Revision note.** This revision adds three features at the user's request:
+manual start/stop of the usage monitor with a persisted setting (§6), watching a
+chosen Claude Code session (§6), and an audible alarm when that session
+finishes a turn (§6). Everything marked *verified* below was checked against
+this machine — live API responses, the actual transcript files, and compiled
+crate sources — rather than taken from documentation.
 
 ---
 
@@ -30,13 +37,19 @@ parsing. The widget is a poll of one endpoint plus a small UI.
 - Launch at Windows logon (user-selected).
 - Single-file installer; no runtime prerequisites beyond Windows 11 + WebView2
   (already present on this machine at 158.0.4370.33).
+- **Manual start/stop of the usage monitor**, on by default, with a persisted
+  setting controlling whether it auto-starts on launch (§6).
+- **Watch a chosen Claude Code session** and **raise an audible alarm when that
+  session's agent finishes a turn**, so a long task completing is noticed from
+  across the room without checking the console (§6).
 
 ### Non-goals
 - Not a general MiniMax console. No model picker, no account management, no
   ability to change plans.
 - Not cross-platform. Windows only.
-- Not a notification/alerting system. (The data needed for thresholds is
-  present in the API; this is deliberately deferred, see §9.)
+- Not a general-purpose alerting system. The widget raises exactly one kind of
+  alert: **"the Claude session you are watching finished a turn"** (§6). Quota
+  threshold alerts are deliberately deferred, see §9.
 - Not a multi-account dashboard.
 
 ### Anti-goals
@@ -48,6 +61,8 @@ parsing. The widget is a poll of one endpoint plus a small UI.
   says so rather than displaying a stale value as if it were current. **Corollary:
   the widget never interpolates a percentage.** Between polls the displayed
   percentage is the last value the server returned, unchanged — see §6.
+- **Must not** fire the session alarm on a false positive. A finished subagent, a
+  truncated response, or a synthetic local message must never trigger it — see §6.
 
 ---
 
@@ -63,6 +78,12 @@ parsing. The widget is a poll of one endpoint plus a small UI.
 | Endpoint host differs by region (`api.minimax.io` vs `www.minimaxi.com`) and the two report count fields with **opposite meanings** | Community reports | We use the international host only, and only consume percent fields, which are unambiguous |
 | The quota endpoint is **undocumented** — not in MiniMax's public API reference | Community tooling, GitHub issue #88 | It can change without notice. The client is written to degrade to "poll failed" rather than mis-parse, and the two known-working URL shapes are both tried (§5) |
 | No published rate limit for the quota endpoint; the response carries no `x-ratelimit-*` headers | Live probe | 5-min polling = 288 req/day on a metadata endpoint. Low risk, and 429 is handled as a first-class failure (§8) rather than assumed away |
+| The Claude Code transcript format is **internal and undocumented** — `.jsonl` files under `~/.claude/projects/<encoded-cwd>/<session-id>.jsonl` | Live inspection of 317 files | The completion trigger is defined defensively (§6) and matches only one exact shape, so a format change degrades to "no alarm" rather than to a wrong alarm |
+| Transcripts reach **25 MB** and are append-only | Live measurement | The watcher tails by **byte offset** and never re-reads a file from the start (§6) |
+| Windows Focus Assist / Do Not Disturb can suppress toasts | Platform behaviour | The alarm's primary channel is a **synthesised WAV played through `PlaySoundW`**, which bypasses toast suppression. The toast is a secondary channel only (§6) |
+| Windows only displays a toast for an **AppUserModelID that is registered**, which comes from an installed Start-menu shortcut | Platform behaviour | The toast is verified in the **installed** build, not in `tauri dev`. The chime is unaffected and rings in both (§6) |
+| `tauri-plugin-notification` v2 cannot brand its toasts on Windows | Verified in the crate sources | The toast uses `notify-rust` directly with the widget's own AppUserModelID, so it appears under the widget's name instead of "Windows PowerShell" (§6) |
+| `PlaySoundW` is a `windows`-crate API that Tauri does not expose | Compiled locally against `windows 0.62.2` | `windows = { version = "0.62", features = ["Win32_Media_Audio"] }` — the same `0.62` line Tauri 2.13 already depends on, so it unifies rather than duplicating the crate (§7) |
 
 ---
 
@@ -194,19 +215,26 @@ JSON — see the "no key" row in §8.
 
 ## 6. The widget
 
-### Layout (280 × 158 logical px, frameless)
+### Layout (300 × 224 logical px, frameless)
 
 ```
-┌────────────────────────────────┐
-│  MiniMax               ● LIVE  │
-│                                │
-│  5-HOUR    ▓▓▓▓▓▓▓░░░   95%  │
-│  resets in 3h 50m              │
-│                                │
-│  WEEKLY     ▓▓▓▓▓▓▓▓░░   97%  │
-│  resets in 6d 12h              │
-└────────────────────────────────┘
+┌────────────────────────────────────┐
+│ MiniMax  Token Plan      ● LIVE  ⏸ │
+│                                    │
+│ 5-HOUR    ▓▓▓▓▓▓▓░░░          95% │
+│ resets in 3h 50m                   │
+│                                    │
+│ WEEKLY   ▓▓▓▓▓▓▓▓░░          97% │
+│ resets in 6d 12h                   │
+│ ────────────────────────────────── │
+│ 🔔 WATCH  "MiniMax usage widget"   │
+│ e7bf25f2 · listening        [Stop] │
+└────────────────────────────────────┘
 ```
+
+The card grew from 280×158 because the session watch row and the monitor toggle
+were added. The exact height is tuned at build time so the content fits without
+scrolling; the width stays at 300 px.
 
 - **Bars** represent *remaining* quota (full bar = 100% remaining), not consumption.
   This is the safer reading: a nearly-full bar means "you're fine", and it matches the
@@ -239,6 +267,194 @@ only the percentage is on a 5-minute refresh.
 
 A **Refresh now** tray item forces an immediate poll, and a successful manual
 refresh resets the backoff ladder.
+
+### Manual start / stop of monitoring
+
+**One persisted switch, `monitoring_enabled`, defaulting to `true`.**
+
+The user asked for the monitor to start by default and for a setting to control
+that. That is a single boolean, persisted in the widget's own config file
+(`%APPDATA%\com.minimaxusage.widget\config.json`, alongside the API key), and it
+is **both** the runtime state and the launch state:
+
+| Situation | Behaviour |
+|---|---|
+| First run, no config file | `monitoring_enabled = true` → polling starts immediately |
+| User clicks ⏸ in the card header, or unticks the tray checkbox | Polling stops. The state is persisted, so it stays off across restarts |
+| User clicks ▶ again | Polling resumes at the next scheduled tick, and the backoff ladder resets |
+| App launches with `monitoring_enabled = false` | The widget shows, but does not poll. The header reads `PAUSED` |
+
+**While paused:** no requests are made, and no backoff timer is running. The card
+keeps displaying the last known percentages, dimmed, with an amber `PAUSED` badge
+in place of `LIVE`, and the countdowns keep ticking (they are local, §6). Nothing
+is blanked, and nothing is stale-but-undisclosed — the paused badge says plainly
+that the numbers are not being refreshed.
+
+**Refresh now** still performs a single poll while paused, because a manual
+refresh is an explicit user action and refusing it would be surprising. It does
+**not** re-enable the scheduled polling — that would silently undo a pause the
+user just set.
+
+The switch is presented in two places, both bound to the same boolean and always
+in sync: a **⏸ / ▶ button in the card header**, and a **checkbox in the tray
+menu**. The tray is the right home for it when the card is hidden; the card is
+the right home when the card is visible.
+
+### Watching a Claude Code session
+
+The user wants to be told when a watched Claude Code session finishes a turn,
+without watching the console.
+
+**Input: a session id, pasted.** The user chose this over a picker list. The
+session id is the transcript file's name stem — Claude Code prints it in
+`/status` and accepts it back via `claude --resume <id>`. The card shows an
+inline input in the watch row for pasting it.
+
+To make pasting practical without turning into a list-picker, one convenience
+button sits next to the input: **"Use latest"**, which fills the field with the
+session id of the **most recently modified** transcript under `~/.claude/projects/`.
+In practice that is the session the user is currently working in. It fills the
+field but does **not** arm the watcher — the user still presses **Watch**.
+
+**Resolution.** The watcher looks for `~/.claude/projects/*/<session-id>.jsonl`.
+If several project directories contain the same id, the most recently modified
+one wins. If none matches, the card shows **"session not found"** and the previous
+watch is left untouched.
+
+**Identity, so the user can confirm they picked the right session.** Once
+resolved, the watch row shows the session's `ai-title` if the transcript has one
+(Claude Code writes `{"type":"ai-title","aiTitle":"…"}`), the decoded project
+directory name otherwise, plus the short id (`e7bf25f2`). The title is what makes
+this trustworthy — it is the same label Claude Code shows for the session.
+
+**Tailing.** The watcher polls the transcript file every 2 seconds, tracking a
+**byte offset**. Each tick it reads only the bytes appended since the last tick,
+splits them into complete lines, and holds any trailing partial line in a buffer
+until the rest arrives. A file that is 25 MB is never re-read from the start.
+
+The watcher **arms at the current end of the file**. Turns that completed before
+the watcher was armed do not fire the alarm — the user is asking to be told
+about things that happen *from now on*. If the file is replaced or truncated
+(length drops below the offset), the offset resets to the new length and the
+watcher continues; a rotated file is a new session, not a replay.
+
+#### The completion trigger
+
+**Fires when, and only when, a newly appended line is:**
+
+```json
+{"type":"assistant","isSidechain":false,
+ "message":{"stop_reason":"end_turn","content":[{"type":"text","text":"…"}]}}
+```
+
+That is: `type == "assistant"`, `isSidechain` is not `true`, `message.stop_reason
+== "end_turn"`, and `message.content` contains a block with `"type":"text"`.
+
+**Every clause of that rule is load-bearing, and the reasoning was measured
+against the transcripts on this machine (120 files scanned):**
+
+| Clause | Why |
+|---|---|
+| `stop_reason == "end_turn"` | `tool_use` means the agent is still working. `stop_sequence` is a synthetic/local message (`"model":"<synthetic>"`, zero usage). `max_tokens` is a truncated response. `null` is mid-turn. None of them are "done" |
+| `isSidechain != true` | Subagent turns are appended to the *same* file with `isSidechain: true`. Without this filter, a finished subagent rings the alarm — measured 9,088 sidechain `tool_use` entries in the corpus |
+| **`content` contains a `text` block** | **A `thinking`-only `end_turn` is followed by another assistant entry with `end_turn` + `text` — in 108 of 108 observed cases, with zero exceptions.** Firing on every `end_turn` would therefore double-fire on most turns. Firing on the `end_turn` that carries the text fires exactly once per completed turn |
+
+Also measured: `end_turn` entries never carry an empty text block (0 out of 294),
+so "has a text block" and "has a non-empty text block" are equivalent and no
+extra guard is needed. The `turn_duration` system entry was rejected as a
+trigger because its count does not match the `end_turn` count (35 vs 28 in one
+file) — it is emitted per turn, not per completion.
+
+Each completion is processed exactly once because it is read from a byte offset
+that only moves forward.
+
+**This is not a Claude Code hook.** Claude Code supports a `Stop` hook, but the
+user's `~/.claude/settings.json` has no `Stop` hook and adding one would mean
+editing their global Claude configuration. Tailing the transcript is read-only
+and touches nothing.
+
+### The alarm
+
+When a completion is detected, the widget raises an alarm on **two channels**.
+
+**Channel 1 — the chime (primary).** A short, synthesised WAV is played through
+the Windows `PlaySoundW` API:
+
+- The WAV is **synthesised in Rust at runtime** — a 3-note ascending arpeggio
+  (880 → 1108 → 1318 Hz), 120 ms per note with a soft attack/decay envelope,
+  44.1 kHz 16-bit mono PCM. No audio asset is shipped, so there is nothing to
+  license and nothing to download.
+- It is written once to `%TEMP%\minimax-widget-chime.wav` at startup, because
+  `PlaySoundW` with `SND_FILENAME` takes a path.
+- Played with `SND_FILENAME | SND_ASYNC`, which is non-blocking and does not
+  interrupt the UI thread.
+- This channel bypasses **Focus Assist / Do Not Disturb**, which can suppress
+  toasts. That is why it is the primary channel and the toast is not.
+
+**Channel 2 — the toast (secondary).** A Windows toast titled *"Claude session
+finished"* whose body is the session label and the first ~140 characters of the
+agent's final answer, newlines collapsed. The toast is shown **once** when the
+alarm first fires, not on every repeat — a toast every 30 seconds would be noise.
+
+The toast is produced with the **`notify-rust` crate directly**, not with
+`tauri-plugin-notification`. The reason is concrete, and was verified in the
+crate sources rather than assumed:
+
+- `tauri-plugin-notification` v2.8.1 delegates to `notify-rust` on Windows and
+  **exposes no `app_id` setter**. `notify-rust`'s Windows backend falls back to
+  `Toast::POWERSHELL_APP_ID` when no app id is supplied, so every toast would
+  be branded **"Windows PowerShell"** with the PowerShell icon — exactly the
+  behaviour the plugin's own docs describe (*"Shows powershell name & icon in
+  development"*).
+- Calling `notify_rust::Notification::new().app_id("com.minimaxusage.widget")`
+  directly lets the toast carry the widget's own identity instead.
+
+The trade-off of calling `notify-rust` directly is that it is a plain crate
+rather than a Tauri plugin: no plugin registration, no JS permission entries, no
+frontend involvement — the toast is raised from Rust, which is where the alarm
+lives anyway.
+
+**The toast only appears once the app is installed.** Windows only displays a
+toast for an AppUserModelID that is registered, and registration comes from a
+Start-menu shortcut — which the NSIS installer creates using the bundle
+identifier. So:
+
+- In `tauri dev`, the toast is dropped and **only the chime rings**. That is
+  expected, not a bug.
+- In the installed build, the toast appears branded as the widget.
+- Either way **the chime rings**, because it goes through `PlaySoundW` and is
+  subject to no notification settings at all.
+
+`notify-rust 4.19` depends on `tauri-winrt-notification 0.8`, which depends on
+`windows ^0.62` — the same `windows` line Tauri 2.13 and the chime use — so the
+`windows` crate appears **once** in the dependency tree, not three times.
+
+**Repetition.** The chime repeats every **30 seconds until acknowledged**, so
+a user who is away from the desk hears it and can come silence it. The toast
+does not repeat.
+
+**Acknowledgement.** Any of these stops the alarm and returns the card to its
+normal state:
+
+- clicking the widget card,
+- the widget regaining focus,
+- the tray menu item **"Stop alarm"**,
+- un-watching the session.
+
+**While the alarm is ringing**, the watch row shows a pulsing `🔔 ALARM` state
+with the session label and a **Stop** button. The alarm is owned by the Rust
+side, so it keeps ringing while the card is hidden — which is the entire point.
+
+**Volume** is whatever the system volume is set to; `PlaySoundW` offers no
+per-sound volume control, and adding a `waveOut` mixer handle for one chime is
+not worth it. If the temp file cannot be written, the alarm degrades to the
+toast alone and logs the reason.
+
+**The alarm is per-turn, not per-task.** Every completed turn rings, because
+Claude Code turns are the only completion signal that exists (§"The completion
+trigger"). A long task that runs for twenty minutes and finishes produces one
+ring at the end; a task that pauses for your input and continues produces a ring
+at each pause. This is the behaviour the user chose.
 
 ### The setup state
 
@@ -276,6 +492,7 @@ wallpapers and does not glow at night.
 | `shadow` | `false` (Windows cannot combine shadow with transparency reliably) |
 | Initial position | top-right of the primary work area, 24px inset |
 | Drag | whole card is a drag region (`data-tauri-drag-region`) |
+| Click behaviour | clicking the card acknowledges a ringing alarm (§6) |
 | Position memory | persisted via `tauri-plugin-window-state` |
 
 ### Autostart
@@ -305,6 +522,11 @@ the way to hide it.
 Left-click: show/hide the widget. Right-click menu:
 - Show / hide widget
 - Refresh now
+- **Monitoring** (checkbox → `monitoring_enabled`, §6)
+- **Watched session** — `e7bf25f2 — "MiniMax usage widget"`. Clicking it copies the
+  session id to the clipboard so it can be pasted elsewhere. When no session is
+  watched, this line is a disabled placeholder reading "Watched session: none".
+- **Stop alarm** — enabled only while the alarm is ringing (§6)
 - Open MiniMax console → `https://platform.minimax.io/console/usage` (the official
   "Plan usage" page, per MiniMax's [usage-rules doc](https://platform.minimax.io/docs/m-plan/usage-rules))
 - Start with Windows (checkbox → `tauri-plugin-autostart`)
@@ -315,27 +537,50 @@ Left-click: show/hide the widget. Right-click menu:
 ## 7. Architecture
 
 ```
-┌──────────────────────────────────────────────┐
-│ Rust (src-tauri)                             │
-│                                              │
-│  poll loop (tokio interval, 5 min)           │
-│    └─ quota::fetch()  ──reqwest──▶ api.minimax.io
-│         │        (primary URL, then fallback) │
-│    key::resolve()                            │
-│    ├─ MINIMAX_WIDGET_KEY                     │
-│    ├─ %APPDATA%/com.minimaxusage.widget/      │
-│    └─ ~/.claude/settings.json                │
-│                                              │
-│  emit("quota", Quota) ──────┐                │
-└─────────────────────────────┼────────────────┘
+┌──────────────────────────────────────────────────────┐
+│ Rust (src-tauri)                                     │
+│                                                      │
+│  poll loop (tokio interval, 5 min)   [gated by      │
+│    └─ quota::fetch() ──reqwest──▶ api.minimax.io    │
+│         │        (primary URL, then fallback)       │
+│    key::resolve()                                    │
+│    ├─ MINIMAX_WIDGET_KEY                             │
+│    ├─ %APPDATA%/com.minimaxusage.widget/              │
+│    └─ ~/.claude/settings.json                        │
+│                                                      │
+│  session watcher (tokio interval, 2 s)               │
+│    └─ session::tail(path, offset)                    │
+│         ~/.claude/projects/*/<id>.jsonl (append-only)│
+│    └─ session::is_completion(line) ──true──▶ alarm   │
+│                                                      │
+│  alarm::fire()                                       │
+│    ├─ synthesise WAV ─▶ %TEMP%\…chime.wav            │
+│    ├─ PlaySoundW(SND_FILENAME|SND_ASYNC)  every 30 s │
+│    └─ tauri-plugin-notification toast (once)         │
+│                                                      │
+│  emit("quota", Quota) ──────┐                        │
+│  emit("watch", Watch) ──────┤                        │
+│  emit("alarm", Alarm) ──────┤                        │
+└─────────────────────────────┼────────────────────────┘
                               ▼
-┌──────────────────────────────────────────────┐
-│ Frontend (vanilla TS + Vite)                 │
-│  render bars, percentages, countdowns        │
-│  tick countdowns locally each second         │
-│  format.ts: ms → "3h 50m" / "6d 12h"        │
-└──────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────┐
+│ Frontend (vanilla TS + Vite)                         │
+│  render bars, percentages, countdowns                │
+│  render watch row, alarm state                       │
+│  tick countdowns locally each second                 │
+│  format.ts: ms → "3h 50m" / "6d 12h"                │
+└──────────────────────────────────────────────────────┘
 ```
+
+**The pause switch gates the poll loop only.** The session watcher has its own
+state — it is armed by having a session id configured, and disarmed by clearing
+it. The two are independent on purpose: you may want to stop hitting the quota
+API for a while and still want to be told when your agent finishes. The card
+shows the two states separately (header badge for polling, watch row for the
+session) so neither is ever ambiguous.
+
+Everything that can raise an alarm lives in Rust, so the alarm keeps working
+while the card is hidden — which is the whole point of the feature.
 
 `tokio` is a direct dependency (with the `time` feature) for the poll interval —
 `tauri::async_runtime` re-exports `spawn` and the sync primitives but not
@@ -355,7 +600,9 @@ mini-widget/
 │   │   ├── main.rs           # setup, plugins, tray, commands
 │   │   ├── quota.rs          # API client + response types
 │   │   ├── key.rs            # key resolution
-│   │   └── settings.rs       # widget's own config file
+│   │   ├── settings.rs       # widget's own config file
+│   │   ├── session.rs        # transcript resolution + completion trigger
+│   │   └── alarm.rs          # WAV synthesis, PlaySoundW, repeat timer
 │   ├── tauri.conf.json
 │   └── Cargo.toml
 ├── docs/superpowers/specs/
@@ -389,11 +636,58 @@ formatter that the app never calls. The test now covers the code that actually s
 (3.x of each plugin exists only as alpha; the stable 2.x line is what Tauri 2.13
 targets, so the versions above are pinned.)
 
+There is **no notification plugin** in that table, on purpose — see §6, "The
+alarm". `tauri-plugin-notification` v2 cannot brand its toasts on Windows, so
+the toast is raised through `notify-rust` directly.
+
 The HTTP client is **plain `reqwest` added directly to `Cargo.toml`** — the
 `tauri-plugin-http` plugin is not used, because it exposes no Rust-side API and the
 frontend never makes network calls (all I/O happens in Rust, §4). `reqwest` needs
 an explicit TLS feature: `native-tls` (Windows Schannel, no OpenSSL to vendor) plus
 `json`.
+
+The Windows chime uses the **`windows` crate directly**:
+
+```toml
+windows = { version = "0.62", features = ["Win32_Media_Audio"] }
+```
+
+`0.62` is not arbitrary — Tauri 2.13.0 already depends on `windows ^0.62`, so
+this unifies with Tauri's own dependency instead of pulling a second copy of the
+crate into the build. The call shape below was **compiled locally against
+`windows 0.62.2` on this machine** to confirm the signatures and the flag
+`BitOr`s:
+
+```rust
+use windows::core::PCWSTR;
+use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FILENAME};
+
+let path: Vec<u16> = wav_path.encode_utf16().chain(std::iter::once(0)).collect();
+unsafe { PlaySoundW(PCWSTR(path.as_ptr()), None, SND_FILENAME | SND_ASYNC) };
+```
+
+(`hmod` is an `Option<HMODULE>`, hence `None`; the flags support `|`.)
+
+`tauri-plugin-notification` v2's `NotificationBuilder` has no `timeout` or
+`urgency` setters, and its `silent()` flag is documented as iOS-specific — so on
+Windows the toast is simply built with a title and body, and the *sound* comes
+from the `PlaySoundW` channel rather than from the toast.
+
+The toast uses **`notify-rust` directly**, with the widget's AppUserModelID:
+
+```rust
+notify_rust::Notification::new()
+    .app_id("com.minimaxusage.widget")   // matches bundle.identifier
+    .summary("Claude session finished")
+    .body(&excerpt)
+    .show()?;                            // Result<windows::NotificationHandle>
+```
+
+`bundle.identifier` in `tauri.conf.json` is `com.minimaxusage.widget`, which is
+also the app's config directory (`%APPDATA%\com.minimaxusage.widget`). The same
+string is the AppUserModelID the NSIS installer's Start-menu shortcut registers,
+which is what makes the toast display under the widget's name rather than under
+"Windows PowerShell".
 
 Tray itself is core Tauri (`tauri::tray::TrayIconBuilder`), not a plugin.
 
@@ -410,14 +704,22 @@ Tray itself is core Tauri (`tauri::tray::TrayIconBuilder`), not a plugin.
 | `base_resp.status_code != 0` | Treated as an error with `status_msg` surfaced in the tooltip. |
 | Primary endpoint 404s / stops parsing | The client falls back to the second URL shape automatically (§5). Both shapes are tried on every failure, so a silent change to one does not blind the widget. |
 | Clock skew | Countdowns derive from server-provided ms offsets, so local clock drift only affects the display tick by the drift amount, not the quota numbers. |
+| Session id not found | The watch row shows **"session not found"** and any previously watched session stays armed. A typo must not silently disarm a working watch |
+| Session file deleted or rotated | The watcher notices the shrink or the missing path, marks the watch as ended, and shows **"session ended"**. It does not keep polling a dead path |
+| Transcript line is malformed JSON | Skipped. A malformed line never triggers an alarm and never crashes the watcher; a partial trailing line is buffered until the rest of it arrives |
+| Transcript format changes | Unknown entry `type` values are ignored. The completion trigger matches one exact shape, so a format change degrades to **"no alarm"**, never to a false alarm |
+| Chime temp file cannot be written | The alarm degrades to the toast alone and the reason is logged. The alarm still fires |
+| Toast cannot be shown | The chime still plays. Windows drops toasts for unregistered AppUserModelIDs and for apps whose notifications are switched off — both are expected, and both are exactly why the chime is the primary channel. The failure is logged, never silent-in-a-bad-way: the card shows the alarm state either way |
+| Alarm is ringing and the app quits | The repeat timer dies with the process. No orphaned audio |
 
 ---
 
 ## 9. Deferred (explicitly out of scope for v1)
 
 - **Threshold notifications** — the API gives everything needed (percent + reset times),
-  so "notify me when weekly drops below 20%" is a small follow-up via
-  `tauri-plugin-notification`. Not in v1.
+  so "notify me when weekly drops below 20%" is a small follow-up.
+  `tauri-plugin-notification` is already a dependency for the alarm, so this needs
+  only a percentage check and a toast. Not in v1.
 - **24-hour usage sparkline** — requires persisting poll history locally
   (`tauri-plugin-store`). Not in v1.
 - **Video-model quota row** — the API's `model_remains` array can carry more than one
@@ -438,7 +740,24 @@ Tray itself is core Tauri (`tauri::tray::TrayIconBuilder`), not a plugin.
   `status: 1` → row normal.
 - **Key resolution**: given a temp `~/.claude/settings.json` fixture, the resolver
   returns the `env.ANTHROPIC_AUTH_TOKEN` value; `MINIMAX_WIDGET_KEY` wins over both.
-- **Config round-trip**: save a key to a temp `config.json`, read it back.
+- **Config round-trip**: save a key to a temp `config.json`, read it back. The same
+  round-trip covers `monitoring_enabled` and the watched session id.
+- **Completion trigger** (`session::is_completion`, fed raw JSON lines): a line
+  with `stop_reason: "end_turn"` **and** a `text` block → true. The same line with
+  `isSidechain: true` → false. `stop_reason: "tool_use"` → false.
+  `stop_reason: "stop_sequence"` → false. `stop_reason: "max_tokens"` → false.
+  `stop_reason: null` → false. An `end_turn` with only a `thinking` block → false.
+  A non-assistant entry → false.
+- **Transcript tailing**: given a temp file, appending a completing line is
+  detected exactly once; appending it again in a new file is a new detection;
+  a file that shrinks resets the offset; a partial trailing line produces no
+  detection until the remainder arrives.
+- **Session resolution**: with two temp project directories containing the same
+  session id, the more recently modified one wins; a session id that matches
+  nothing is an error, not a panic.
+- **WAV synthesis** (`alarm::synthesise_chime`): the output starts with a `RIFF`
+  header, its declared data length matches the actual sample count, and the
+  samples are not all zero (i.e. it is audible).
 
 **Frontend unit tests** (`node --test src/*.test.ts`, no new dependency):
 - **`format.ts`**: `13807397` ms → `"3h 50m"`, `563450922` ms → `"6d 12h"`,
@@ -452,6 +771,21 @@ Tray itself is core Tauri (`tauri::tray::TrayIconBuilder`), not a plugin.
   tray checkbox reflects reality.
 - Block the network; confirm the card dims, the dot turns amber, the last values
   stay visible, and the backoff ladder engages.
+- Press ⏸; confirm no further requests reach the network (check the tray's
+  "Refresh now" still works once), the header reads `PAUSED`, the card dims, and
+  the state survives an app restart.
+- Paste the current session's id into the watch row, press **Watch**, and confirm
+  the row shows the session's `ai-title` — so the user can tell it is the right one.
+- Send a prompt that finishes a turn; confirm the chime plays, the card shows the
+  pulsing alarm state, and the chime repeats every 30 s until acknowledged. Click
+  the card — the alarm stops. (In `tauri dev` the toast is expected to be
+  absent; see §6.)
+- **After installing**, repeat the same test and confirm the toast now appears,
+  branded as the widget and not as "Windows PowerShell".
+- Confirm the alarm does **not** fire for a turn that ends in a tool call, and
+  does **not** fire when a subagent finishes.
+- Hide the widget (tray), then trigger a completion; confirm the chime still
+  plays while the card is hidden.
 
 ---
 
@@ -460,26 +794,48 @@ Tray itself is core Tauri (`tauri::tray::TrayIconBuilder`), not a plugin.
 - `npm run tauri dev` for development.
 - `npm run tauri build` → NSIS installer at
   `src-tauri/target/release/bundle/nsis/*.exe`.
+- `bundle.identifier` is `com.minimaxusage.widget`. It determines the config
+  directory (`%APPDATA%\com.minimaxusage.widget`), the AppUserModelID, and the
+  Start-menu shortcut the NSIS installer creates — which is what registers the
+  AUMID that lets the toast display (§6).
 - The installer does **not** write the autostart registry entry. `tauri-plugin-autostart`
   owns it at runtime, and the app enables it on first run (§6).
+- **No audio asset is packaged.** The chime is synthesised in Rust at runtime
+  (§6), so the installer carries no `.wav` and the build has nothing to download.
 
 ---
 
 ## 12. What is left for the builder
 
 1. Scaffold the Tauri v2 project (vanilla TS template, npm) into the working dir.
-2. Implement `key.rs`, `quota.rs`, `settings.rs`, and `main.rs` (setup, tray, plugins,
-   the `get_quota` command, the `save_key` command).
-3. Implement the frontend (`main.ts`, `style.css`, `format.ts`), including the setup
-   state.
-4. Write the tests from §10 (Rust `cargo test` + `node --test`).
-5. Build, run, verify numbers against the console.
-6. Package the NSIS installer.
+   Set `bundle.identifier` to `com.minimaxusage.widget` and the window config
+   from §6 (frameless, transparent, always-on-top, skipTaskbar, 300 × 224).
+2. Implement `key.rs`, `quota.rs`, `settings.rs`, and `main.rs` (setup, tray,
+   plugins, the `get_quota` command, the `save_key` command).
+3. Implement `session.rs`: resolve a session id to a transcript path, read the
+   session's `ai-title`, tail the file by byte offset, and implement
+   `is_completion` **exactly** as specified in §6 — including the `text`-block
+   clause, which is the difference between one alarm per turn and two.
+4. Implement `alarm.rs`: synthesise the chime WAV, write it to `%TEMP%`, play it
+   with `PlaySoundW` (the call shape in §7), repeat every 30 s, and raise the
+   `notify-rust` toast once with the widget's AppUserModelID.
+5. Wire the manual start/stop switch (§6): one persisted `monitoring_enabled`
+   boolean, a header button and a tray checkbox bound to it, and a poll loop
+   that honours it. "Refresh now" polls once without re-enabling the loop.
+6. Implement the frontend (`main.ts`, `style.css`, `format.ts`), including the
+   setup state, the watch row, the alarm state, and the pause badge.
+7. Write the tests from §10 (Rust `cargo test` + `node --test`).
+8. Build, run, verify numbers against the console.
+9. Package the NSIS installer, **install it**, and re-verify the toast.
 
 ### Open items for the user
 
 - The vanilla-TypeScript frontend (§4) is a judgement call; say the word and it
   becomes Vue.
+- `monitoring_enabled` is a **single** switch that is both the runtime state and
+  the launch state, so pausing survives a restart. The alternative — a separate
+  "start on launch" setting plus a transient pause — is a one-line change if
+  that is what you would rather have.
 
 ---
 
@@ -504,5 +860,16 @@ Tray itself is core Tauri (`tauri::tray::TrayIconBuilder`), not a plugin.
   (console usage page URL, window semantics), [rate limits](https://platform.minimax.io/docs/guides/rate-limits)
 - Tauri v2 docs — `WindowConfig` (`decorations`, `transparent`, `alwaysOnTop`,
   `skipTaskbar`, `shadow`), `TrayIconBuilder`, `async_runtime`, plugin list, v2.13.0 release
+- Tauri notification plugin docs — "Only works for installed apps. Shows powershell
+  name & icon in development."
+- `tauri-plugin-notification` 2.8.1 source — no `app_id` setter; delegates to `notify-rust` on Windows
+- `notify-rust` 4.19.0 source — `app_id()` is public API; the Windows backend falls back
+  to `Toast::POWERSHELL_APP_ID` when no app id is given; Windows dep is `tauri-winrt-notification 0.8`,
+  which depends on `windows ^0.62` (unifies with Tauri's own `windows` dep)
+- `windows` 0.62.2 — `PlaySoundW(PCWSTR, Option<HMODULE>, SND_FLAGS)` with
+  `SND_FILENAME | SND_ASYNC | SND_LOOP` and `SND_PURGE`; compiled locally against the
+  exact call shape in §7
+- Windows toast AppUserModelID registration — a toast only displays for an AUMID that a
+  Start-menu shortcut registers, which the NSIS installer creates
 - Node.js v24 — native TypeScript type-stripping + built-in `node --test` runner
   (verified locally: `tests 1 / pass 1`, no extra dependency)
