@@ -1,0 +1,20 @@
+﻿[08:53:11] === Tauri toolchain install starting ===
+[08:53:11] Installing VS 2022 Build Tools (VCTools workload). THIS PROMPTS FOR UAC - click Yes.
+[09:02:59] winget VS Build Tools exit code: 0
+[09:02:59] Installing Rustup (per-user, no UAC expected)...
+[09:03:53] winget Rustup exit code: 0
+[09:03:53] Added C:\Users\jezre\.cargo\bin to PATH
+[09:03:53] Setting default toolchain to stable-x86_64-pc-windows-msvc...
+[09:03:53] rustup default exit code: 0
+[09:03:53] rustc: rustc 1.100.1 (20ddd0171 2026-11-25)
+[09:03:53] cargo: cargo 1.100.1 (3acc79c0c 2026-11-05)
+[09:03:53] VS install path: C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools
+[09:03:54] link.exe: C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\bin\Hostx64\x64\link.exe
+[09:03:54] Smoke test: cargo new + build (verifies rustc AND the MSVC linker)
+[09:03:54]   cargo new:     Creating binary (application) `toolchain-smoke` package
+[09:03:54]   cargo new: note: see more `Cargo.toml` keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+[09:03:55]   build:    Compiling toolchain-smoke v0.1.0 (C:\Users\jezre\Documents\proj\mini-widget\scripts\toolchain-smoke)
+[09:03:57]   build:     Finished `dev` profile [unoptimized + debuginfo] target(s) in 2.25s
+[09:03:57] SMOKE TEST BUILD EXIT CODE: 0
+[09:03:57] SMOKE TEST PASSED - rustc + linker both working
+[09:03:57] === toolchain install finished ===
