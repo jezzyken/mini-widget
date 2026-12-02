@@ -1,7 +1,7 @@
 # MiniMax Usage Widget — Design
 
 **Date:** 2026-12-02
-**Status:** Revised — ready for approval
+**Status:** Approved — ready to plan
 **Working dir:** `C:\Users\jezre\Documents\proj\mini-widget`
 
 **Revision note.** This revision adds three features at the user's request:
@@ -10,6 +10,17 @@ chosen Claude Code session (§6), and an audible alarm when that session
 finishes a turn (§6). Everything marked *verified* below was checked against
 this machine — live API responses, the actual transcript files, and compiled
 crate sources — rather than taken from documentation.
+
+**Builder-check note.** A second pass over the full transcript corpus (154,051
+lines, 318 files) corrected two claims in the earlier revision — where subagent
+transcripts live, and the stated reason for the `isSidechain` clause — and
+resolved twelve implementation-detail questions that the previous draft left to
+the builder: which files "use latest" may consider, what counts as a complete
+line, when a resume polls, what happens when a completion lands on a ringing
+alarm, which events acknowledge it, how the byte offset advances, which
+`ai-title` is shown, the pause-state display, what a restored watch does, the key
+storage format, and one contradiction about the notification dependency. The
+answers are folded into §6, §7, §8, §9 and §10 below.
 
 ---
 
@@ -104,11 +115,12 @@ UI code is portable to Electron if the toolchain ever becomes a problem.
 
 ### Frontend: vanilla TypeScript vs a framework
 
-The entire UI is a header, two progress bars, two countdowns, and a status dot.
-That is ~150 lines of TypeScript with no framework involved. **Chosen: vanilla
-TypeScript + Vite.** A framework would add a dependency and a build step for
-components that do not recur. (User has `@vue/cli` installed globally, so Vue would
-be a familiar choice — this is a judgement call, easy to change if they prefer it.)
+The entire UI is a header, two progress bars, two countdowns, a status
+indicator, a watch row, and a setup form. That is a few hundred lines of
+TypeScript with no framework involved. **Chosen: vanilla TypeScript + Vite.** A
+framework would add a dependency and a build step for components that do not
+recur. (User has `@vue/cli` installed globally, so Vue would be a familiar
+choice — this is a judgement call, easy to change if they prefer it.)
 
 ### Where the API call happens
 
@@ -228,8 +240,15 @@ JSON — see the "no key" row in §8.
 │ resets in 6d 12h                   │
 │ ────────────────────────────────── │
 │ 🔔 WATCH  "MiniMax usage widget"   │
-│ e7bf25f2 · listening        [Stop] │
+│ e7bf25f2 · listening            ×  │
 └────────────────────────────────────┘
+```
+
+While the alarm is ringing the watch row is replaced by the alarm state:
+
+```
+│ 🔔 ALARM — 2 turns finished         │
+│ "MiniMax usage widget"      [Stop] │
 ```
 
 The card grew from 280×158 because the session watch row and the monitor toggle
@@ -246,13 +265,25 @@ scrolling; the width stays at 300 px.
   integers). The *countdown* is what moves continuously.
 - **Bar colour** by remaining percentage: green ≥ 50%, amber 20–49%, red < 20%.
   Exhausted (`status: 2`) renders as a 0% bar in red.
-- **Status dot**: green = last poll succeeded and the last good value is younger than
-  2× the poll interval (10 min at the default 5-min cadence); amber = the poll failed
-  or the value is staler than that; red = no value ever received.
+- **One indicator, four states.** The header carries a single status indicator — a
+  coloured dot and a label — so nothing on the card can contradict anything else:
+
+  | State | Colour | Label | Meaning |
+  |---|---|---|---|
+  | `LIVE` | green | `LIVE` | Polling is on, the last poll succeeded, and the last good value is younger than 2× the poll interval (10 min at the default 5-min cadence) |
+  | `PAUSED` | amber | `PAUSED` | The user paused the monitor. The numbers are the last known ones and are **not** being refreshed |
+  | `STALE` | amber | `STALE` | Polling is on, but the last poll failed, or the value is older than 2× the poll interval |
+  | `NO DATA` | red | `NO DATA` | No value has ever been received |
+
+  The **card is dimmed whenever the indicator is not `LIVE`**. One rule, one
+  cause: "dimmed" always means "these numbers are not currently live", whether
+  the reason is a pause or a failure. There is no separate dot colour to keep in
+  sync with the badge — there is only the badge.
 - **Countdowns** tick locally every second from the millisecond offsets captured at
   poll time, so they stay smooth without extra API traffic.
-- **Never blank.** On poll failure the widget dims slightly and the dot turns amber,
-  keeping the last known percentages visible but clearly marked as not current.
+- **Never blank.** On poll failure the widget dims and the indicator reads
+  `STALE`, keeping the last known percentages visible but clearly marked as not
+  current.
 - **Rows hide themselves when not applicable.** A window with `status: 3` is not
   rendered at all; `status: 2` renders as exhausted (§5). A window whose `end_time`
   has passed renders as "resetting…" until a new window appears.
@@ -282,18 +313,28 @@ is **both** the runtime state and the launch state:
 | First run, no config file | `monitoring_enabled = true` → polling starts immediately |
 | User clicks ⏸ in the card header, or unticks the tray checkbox | Polling stops. The state is persisted, so it stays off across restarts |
 | User clicks ▶ again | Polling resumes at the next scheduled tick, and the backoff ladder resets |
-| App launches with `monitoring_enabled = false` | The widget shows, but does not poll. The header reads `PAUSED` |
+| App launches with `monitoring_enabled = false` | The widget shows, but does not poll. The indicator reads `PAUSED` |
+
+**Resume is not an instant poll.** The poll loop is a single long-lived interval
+that is *gated* by `monitoring_enabled`, not torn down and rebuilt on pause.
+While paused the tick fires and does nothing — no request, no backoff state. On
+resume, the next poll is the next tick on the launch-anchored 5-minute cadence,
+so it can be up to 5 minutes away; **Refresh now** is there for when the user
+wants the number immediately. Anchoring the cadence to launch rather than to the
+last poll also keeps the request pattern predictable across pause/resume cycles.
 
 **While paused:** no requests are made, and no backoff timer is running. The card
-keeps displaying the last known percentages, dimmed, with an amber `PAUSED` badge
-in place of `LIVE`, and the countdowns keep ticking (they are local, §6). Nothing
-is blanked, and nothing is stale-but-undisclosed — the paused badge says plainly
+keeps displaying the last known percentages, dimmed, with the indicator reading
+`PAUSED`, and the countdowns keep ticking (they are local, §6). Nothing is
+blanked, and nothing is stale-but-undisclosed — the `PAUSED` label says plainly
 that the numbers are not being refreshed.
 
 **Refresh now** still performs a single poll while paused, because a manual
 refresh is an explicit user action and refusing it would be surprising. It does
 **not** re-enable the scheduled polling — that would silently undo a pause the
-user just set.
+user just set. A successful manual refresh updates the numbers but leaves the
+indicator reading `PAUSED`: the indicator describes the *monitoring mode*, not
+the freshness of the numbers, and the mode really is paused.
 
 The switch is presented in two places, both bound to the same boolean and always
 in sync: a **⏸ / ▶ button in the card header**, and a **checkbox in the tray
@@ -310,16 +351,44 @@ session id is the transcript file's name stem — Claude Code prints it in
 `/status` and accepts it back via `claude --resume <id>`. The card shows an
 inline input in the watch row for pasting it.
 
+The watch row carries four controls: the **input**, a **Watch** button, the
+**"Use latest"** convenience button, and — once a session is armed — an **×**
+that un-watches it. In the `alarm` state the row shows a **Stop** button instead
+of `×` (acknowledging the alarm is a different act from un-watching), and in the
+`ended` state it shows **Watch again**.
+
 To make pasting practical without turning into a list-picker, one convenience
 button sits next to the input: **"Use latest"**, which fills the field with the
-session id of the **most recently modified** transcript under `~/.claude/projects/`.
-In practice that is the session the user is currently working in. It fills the
-field but does **not** arm the watcher — the user still presses **Watch**.
+session id of the **most recently modified main transcript** under
+`~/.claude/projects/`. In practice that is the session the user is currently
+working in. It fills the field but does **not** arm the watcher — the user still
+presses **Watch**.
 
-**Resolution.** The watcher looks for `~/.claude/projects/*/<session-id>.jsonl`.
-If several project directories contain the same id, the most recently modified
-one wins. If none matches, the card shows **"session not found"** and the previous
-watch is left untouched.
+**Two kinds of file live under `~/.claude/projects/`, and only one of them is a
+session:**
+
+| Path shape | What it is |
+|---|---|
+| `projects/<encoded-cwd>/<session-id>.jsonl` | A **main** session transcript. The file stem is the session id |
+| `projects/<encoded-cwd>/<session-id>/subagents/agent-<hex>.jsonl` | A **subagent** transcript. Its stem is not a session id and it can never be watched |
+
+The distinction is load-bearing, not pedantry. A recursive "most recently
+modified `.jsonl`" search currently returns a **subagent** file — on this machine
+the newest transcript under `~/.claude/projects/` is
+`…/mini-widget/<session-id>/subagents/agent-<hex>.jsonl`, newer than the main
+session file it belongs to. Feeding that stem to the watcher would either fail
+to resolve, or arm the watcher on a file in which every assistant entry is a
+subagent entry — which never satisfies the completion trigger. That is a
+silently deaf widget, the worst failure mode this feature has.
+
+So both **"Use latest"** and **resolution** are restricted to **depth-2 main
+transcripts**: `projects/*/<uuid>.jsonl`. The stem must parse as a UUID; anything
+else is rejected as "session not found" rather than being half-matched.
+
+**Resolution.** The watcher looks for `~/.claude/projects/*/<session-id>.jsonl`
+among the main transcripts only. If several project directories contain the
+same id, the most recently modified one wins. If none matches, the card shows
+**"session not found"** and the previous watch is left untouched.
 
 **Identity, so the user can confirm they picked the right session.** Once
 resolved, the watch row shows the session's `ai-title` if the transcript has one
@@ -327,16 +396,54 @@ resolved, the watch row shows the session's `ai-title` if the transcript has one
 directory name otherwise, plus the short id (`e7bf25f2`). The title is what makes
 this trustworthy — it is the same label Claude Code shows for the session.
 
+The title is taken from the **last `ai-title` entry in the first 1 MB** of the
+transcript (84 of the 142 main transcripts have one, sometimes many, and two of
+them are *revised* mid-session), and it is then kept **live**: the tailer
+already reads every appended line, so a later `ai-title` entry simply replaces
+the displayed title. The 1 MB cap keeps arming cheap on a 25 MB transcript. The
+title is cosmetic, and a stale one is corrected by the live update within a
+tick or two.
+
 **Tailing.** The watcher polls the transcript file every 2 seconds, tracking a
 **byte offset**. Each tick it reads only the bytes appended since the last tick,
 splits them into complete lines, and holds any trailing partial line in a buffer
 until the rest arrives. A file that is 25 MB is never re-read from the start.
 
+**A complete line is one terminated by `\n`.** The corpus supports that model:
+all 318 transcripts end with `\n`, and not one mid-file line lacks its
+terminator. The largest single line is 2 MB, so the buffer is capped at **8 MB**;
+on overflow the buffer is dropped and the reader resyncs at the next `\n`, so one
+pathological line can never grow the buffer without bound.
+
+**Idle flush.** A newline is the normal terminator, but a writer that dies
+mid-write leaves a final line without one — and that line may be exactly the
+completion the user is waiting for. So: if the file has not grown for **3 ticks
+(6 seconds)** and the buffered bytes parse as a complete JSON object, the buffer
+is treated as a complete line and processed. This cannot produce a false alarm,
+because the trigger is an exact shape — a truncated line simply does not parse.
+The flush applies only to the trailing buffer.
+
+**The offset advances by the bytes actually read**, not by the file length
+observed before the read. A write landing between the metadata read and the file
+read would otherwise be silently skipped — a missed turn, and so a missed alarm,
+with no error anywhere.
+
+**If the file shrinks** (length below the offset) it was replaced or rotated, so
+the offset resets to **0** and the file is re-scanned — with the alarms from that
+re-scan **suppressed**. The re-scan is a re-arm, not a replay: only turns that
+complete *after* the reset can ring. Without the suppression, replacing a
+transcript would fire a burst of alarms for turns that had already finished.
+
+The path is resolved **once, at arm time**. A session does not move between
+project directories, and re-resolving every tick would only add failure modes.
+
 The watcher **arms at the current end of the file**. Turns that completed before
 the watcher was armed do not fire the alarm — the user is asking to be told
-about things that happen *from now on*. If the file is replaced or truncated
-(length drops below the offset), the offset resets to the new length and the
-watcher continues; a rotated file is a new session, not a replay.
+about things that happen *from now on*. **A watch restored from the config on
+app restart arms the same way**, at the current end of the file: turns that
+finished while the app was closed do not alarm. Opening with a burst of alarms
+for old turns would be worse than missing them, and the user is at the machine
+when the app starts.
 
 #### The completion trigger
 
@@ -351,19 +458,22 @@ That is: `type == "assistant"`, `isSidechain` is not `true`, `message.stop_reaso
 == "end_turn"`, and `message.content` contains a block with `"type":"text"`.
 
 **Every clause of that rule is load-bearing, and the reasoning was measured
-against the transcripts on this machine (120 files scanned):**
+against the transcripts on this machine (154,051 lines across 318 files):**
 
 | Clause | Why |
 |---|---|
 | `stop_reason == "end_turn"` | `tool_use` means the agent is still working. `stop_sequence` is a synthetic/local message (`"model":"<synthetic>"`, zero usage). `max_tokens` is a truncated response. `null` is mid-turn. None of them are "done" |
-| `isSidechain != true` | Subagent turns are appended to the *same* file with `isSidechain: true`. Without this filter, a finished subagent rings the alarm — measured 9,088 sidechain `tool_use` entries in the corpus |
-| **`content` contains a `text` block** | **A `thinking`-only `end_turn` is followed by another assistant entry with `end_turn` + `text` — in 108 of 108 observed cases, with zero exceptions.** Firing on every `end_turn` would therefore double-fire on most turns. Firing on the `end_turn` that carries the text fires exactly once per completed turn |
+| `isSidechain != true` | **Correction to an earlier draft of this spec.** Subagent turns are *not* appended to the same file — Claude Code writes them to a separate `subagents/agent-<hex>.jsonl`. All 32,081 assistant entries in the 142 main transcripts have `isSidechain: false`, and all 17,075 `isSidechain: true` entries live in the subagent files. The clause is therefore **belt-and-braces** on the files actually watched. It is kept because it costs nothing and because the rule is a *safety* rule — "never alarm on something that is not this session's own turn" — that should hold even if Claude Code changes where it puts subagent transcripts. The clause is right; only its stated reason was wrong |
+| **`content` contains a `text` block** | **A `thinking`-only `end_turn` is followed by another assistant entry with `end_turn` + `text` — in 108 of 108 observed cases, with zero exceptions.** Firing on every `end_turn` would therefore double-fire on most turns: 266 of the 397 main-chain `end_turn` entries are thinking-only. Firing on the `end_turn` that carries the text fires exactly once per completed turn — verified against 66 sampled user-prompt segments, 66 of which produced exactly one fire |
 
 Also measured: `end_turn` entries never carry an empty text block (0 out of 294),
 so "has a text block" and "has a non-empty text block" are equivalent and no
-extra guard is needed. The `turn_duration` system entry was rejected as a
-trigger because its count does not match the `end_turn` count (35 vs 28 in one
-file) — it is emitted per turn, not per completion.
+extra guard is needed. `content` is an array in 49,145 of 49,145 assistant
+entries; text blocks carry exactly `{type, text}`; no `end_turn` entry has a
+synthetic model; and no non-assistant entry type carries
+`message.stop_reason == "end_turn"`. The `turn_duration` system entry was
+rejected as a trigger because its count does not match the `end_turn` count
+(35 vs 28 in one file) — it is emitted per turn, not per completion.
 
 Each completion is processed exactly once because it is read from a byte offset
 that only moves forward.
@@ -433,13 +543,49 @@ identifier. So:
 a user who is away from the desk hears it and can come silence it. The toast
 does not repeat.
 
+**One alarm episode, several completions.** If another turn completes while the
+alarm is already ringing, it is the *same* episode: the 30-second timer is **not**
+restarted (the next chime still comes at the next 30-second boundary, so the
+alarm stays urgent rather than being pushed out by continued activity), the toast
+is **not** shown again (a toast every 30 seconds would be noise), and the card
+shows the **count** of turns that have finished in this episode —
+`🔔 ALARM — 2 turns finished`. Acknowledging clears the alarm and the count
+together.
+
 **Acknowledgement.** Any of these stops the alarm and returns the card to its
 normal state:
 
-- clicking the widget card,
-- the widget regaining focus,
+- clicking anywhere on the widget card (including the ⏸/▶ header button),
+- the widget window regaining focus,
+- **showing the card from the tray** — walking over and opening the widget is
+  the user checking on it, which is exactly the act the alarm was asking for,
 - the tray menu item **"Stop alarm"**,
+- the watch row's **Stop** button while the alarm is ringing,
 - un-watching the session.
+
+Acknowledgement is idempotent and reaches the Rust side through an `ack_alarm`
+command; every listed event is wired to it.
+
+**The watch row is a small state machine**, and the alarm state has precedence
+over the others:
+
+| State | Shown as | Meaning |
+|---|---|---|
+| `not-watched` | input + **Watch** button | No session id configured |
+| `watching` | `e7bf25f2 · listening` | Armed and tailing |
+| `alarm` | pulsing `🔔 ALARM — N turns finished` + **Stop** | A completion fired and is not yet acknowledged |
+| `ended` | `session ended` + **Watch again** | The transcript was deleted or rotated |
+| `not-found` | `session not found` + the input | The pasted id resolved to nothing |
+
+`alarm` wins over `watching` and over `ended`. In particular, **if the watched
+transcript is deleted while the alarm is ringing, the alarm keeps ringing** —
+the file disappearing *is* the completion the user wanted to hear about — and the
+row stays in the `alarm` state. Only after the alarm is acknowledged does the
+row fall back to `ended`.
+
+The **Stop** button in the `alarm` state acknowledges the alarm; it is not the
+same control as un-watching. Un-watching (clearing the id) is a separate `×`
+next to the input, and it also acknowledges.
 
 **While the alarm is ringing**, the watch row shows a pulsing `🔔 ALARM` state
 with the session label and a **Stop** button. The alarm is owned by the Rust
@@ -464,7 +610,7 @@ a one-line hint about where the key comes from. Saving writes
 `%APPDATA%\com.minimaxusage.widget\config.json` and re-resolves immediately — no
 restart. The card returns to the quota view as soon as a poll succeeds.
 
-This is deliberately a **state of the existing 280×158 card**, not a separate
+This is deliberately a **state of the existing 300×224 card**, not a separate
 settings window. A second window means a second frameless/transparent surface to
 position, style, and test, and the widget's whole value proposition is that it is
 one small always-there thing. The setup state only appears when the widget would
@@ -472,6 +618,14 @@ otherwise be useless, and it is gone the moment a key is saved.
 
 The key is never displayed back in full after saving — the input is masked and the
 stored value is not re-rendered.
+
+**The key is stored in plaintext** in
+`%APPDATA%\com.minimaxusage.widget\config.json`, inside the user's own profile
+with the user's own ACL. That is deliberate: the same `sk-cp-…` key is already
+sitting in plaintext in `~/.claude/settings.json` (§5), so encrypting it in the
+widget's config would add a crypto dependency and a migration story without
+adding any real protection. The anti-goal in §2 is about the key ending up in the
+*repo* or in a world-readable file, and neither happens here.
 
 ### Look
 
@@ -556,7 +710,7 @@ Left-click: show/hide the widget. Right-click menu:
 │  alarm::fire()                                       │
 │    ├─ synthesise WAV ─▶ %TEMP%\…chime.wav            │
 │    ├─ PlaySoundW(SND_FILENAME|SND_ASYNC)  every 30 s │
-│    └─ tauri-plugin-notification toast (once)         │
+│    └─ notify-rust toast (once, app_id = bundle id)   │
 │                                                      │
 │  emit("quota", Quota) ──────┐                        │
 │  emit("watch", Watch) ──────┤                        │
@@ -576,8 +730,8 @@ Left-click: show/hide the widget. Right-click menu:
 state — it is armed by having a session id configured, and disarmed by clearing
 it. The two are independent on purpose: you may want to stop hitting the quota
 API for a while and still want to be told when your agent finishes. The card
-shows the two states separately (header badge for polling, watch row for the
-session) so neither is ever ambiguous.
+shows the two states separately (the header indicator for polling, the watch row
+for the session) so neither is ever ambiguous.
 
 Everything that can raise an alarm lives in Rust, so the alarm keeps working
 while the card is hidden — which is the whole point of the feature.
@@ -698,15 +852,15 @@ Tray itself is core Tauri (`tauri::tray::TrayIconBuilder`), not a plugin.
 | Situation | Behaviour |
 |---|---|
 | No key resolvable | Widget shows the **setup state** (§6): a masked key input and Save button. No crash, no silent 0%. |
-| Poll fails (network / 401 / 5xx) | Keep last good values, dim the card, dot → amber, retry with exponential backoff (5 min → 10 min → 20 min, capped at 30 min). On a 401 specifically, surface "key rejected" — that needs user action, not a retry. |
+| Poll fails (network / 401 / 5xx) | Keep last good values, dim the card, indicator → `STALE`, retry with exponential backoff (5 min → 10 min → 20 min, capped at 30 min). On a 401 specifically, surface "key rejected" — that needs user action, not a retry. |
 | **429 (rate limited)** | Treated as a poll failure, but with its own message ("rate limited, backing off") and it counts toward the same backoff ladder. A 429 does **not** clear the last good values and does **not** turn the dot red — it is a temporary condition, and the backoff ladder already handles it. Because there is no published limit for this endpoint and no `x-ratelimit-*` headers to read, the widget cannot know when it is safe again; it just backs off to the 30-minute cap and stays there until a poll succeeds. |
 | Malformed JSON / unexpected shape | Treated as a poll failure; the parser is strict about the fields it needs and lenient about extra fields. |
 | `base_resp.status_code != 0` | Treated as an error with `status_msg` surfaced in the tooltip. |
 | Primary endpoint 404s / stops parsing | The client falls back to the second URL shape automatically (§5). Both shapes are tried on every failure, so a silent change to one does not blind the widget. |
 | Clock skew | Countdowns derive from server-provided ms offsets, so local clock drift only affects the display tick by the drift amount, not the quota numbers. |
-| Session id not found | The watch row shows **"session not found"** and any previously watched session stays armed. A typo must not silently disarm a working watch |
-| Session file deleted or rotated | The watcher notices the shrink or the missing path, marks the watch as ended, and shows **"session ended"**. It does not keep polling a dead path |
-| Transcript line is malformed JSON | Skipped. A malformed line never triggers an alarm and never crashes the watcher; a partial trailing line is buffered until the rest of it arrives |
+| Session id not found | The watch row shows **"session not found"** and any previously watched session stays armed. A typo must not silently disarm a working watch. Only depth-2 main transcripts (`projects/*/<uuid>.jsonl`) are searched, and the id must parse as a UUID — a subagent stem (`agent-<hex>`) is not a session id and is rejected here rather than half-matched |
+| Session file deleted or rotated | The watcher notices the shrink or the missing path and the watch row falls back to **"session ended"**. It does not keep polling a dead path. **If the alarm is ringing at that moment, the alarm keeps ringing** and the row stays in the `alarm` state until it is acknowledged (§6) |
+| Transcript line is malformed JSON | Skipped. A malformed line never triggers an alarm and never crashes the watcher; a partial trailing line is buffered until the rest of it arrives. The buffer is capped at 8 MB (overflow → drop and resync at the next newline), and a trailing buffer that parses as complete JSON is flushed after 3 idle ticks (§6) |
 | Transcript format changes | Unknown entry `type` values are ignored. The completion trigger matches one exact shape, so a format change degrades to **"no alarm"**, never to a false alarm |
 | Chime temp file cannot be written | The alarm degrades to the toast alone and the reason is logged. The alarm still fires |
 | Toast cannot be shown | The chime still plays. Windows drops toasts for unregistered AppUserModelIDs and for apps whose notifications are switched off — both are expected, and both are exactly why the chime is the primary channel. The failure is logged, never silent-in-a-bad-way: the card shows the alarm state either way |
@@ -718,8 +872,8 @@ Tray itself is core Tauri (`tauri::tray::TrayIconBuilder`), not a plugin.
 
 - **Threshold notifications** — the API gives everything needed (percent + reset times),
   so "notify me when weekly drops below 20%" is a small follow-up.
-  `tauri-plugin-notification` is already a dependency for the alarm, so this needs
-  only a percentage check and a toast. Not in v1.
+  `notify-rust` is already a dependency for the alarm, so this needs only a
+  percentage check and a toast. Not in v1.
 - **24-hour usage sparkline** — requires persisting poll history locally
   (`tauri-plugin-store`). Not in v1.
 - **Video-model quota row** — the API's `model_remains` array can carry more than one
@@ -747,14 +901,24 @@ Tray itself is core Tauri (`tauri::tray::TrayIconBuilder`), not a plugin.
   `isSidechain: true` → false. `stop_reason: "tool_use"` → false.
   `stop_reason: "stop_sequence"` → false. `stop_reason: "max_tokens"` → false.
   `stop_reason: null` → false. An `end_turn` with only a `thinking` block → false.
-  A non-assistant entry → false.
+  An `end_turn` whose model is `"<synthetic>"` → false. A non-assistant entry →
+  false. A `content` that is not an array → false.
 - **Transcript tailing**: given a temp file, appending a completing line is
   detected exactly once; appending it again in a new file is a new detection;
-  a file that shrinks resets the offset; a partial trailing line produces no
-  detection until the remainder arrives.
+  a file that shrinks resets the offset to 0 and **re-scans without firing**;
+  a partial trailing line produces no detection until the remainder arrives; a
+  trailing buffer that parses as complete JSON is flushed after 3 idle ticks; a
+  buffer over 8 MB is dropped and the reader resyncs at the next newline; and
+  the offset advances by the **bytes actually read**.
 - **Session resolution**: with two temp project directories containing the same
   session id, the more recently modified one wins; a session id that matches
-  nothing is an error, not a panic.
+  nothing is an error, not a panic; a subagent stem (`agent-<hex>`) and a
+  non-UUID stem are both rejected; and "use latest" picks the newest **main**
+  transcript even when a newer subagent file exists alongside it.
+- **Alarm state machine**: a second completion while the alarm is ringing does
+  not restart the repeat timer and does not re-show the toast, but does
+  increment the turn count; acknowledging clears both the alarm and the count;
+  a delete of the transcript while the alarm is ringing does not silence it.
 - **WAV synthesis** (`alarm::synthesise_chime`): the output starts with a `RIFF`
   header, its declared data length matches the actual sample count, and the
   samples are not all zero (i.e. it is audible).
@@ -769,23 +933,32 @@ Tray itself is core Tauri (`tauri::tray::TrayIconBuilder`), not a plugin.
 - Drag the widget; restart the app; confirm the position is remembered.
 - Restart Windows; confirm the widget auto-launches at logon (Run key) and that the
   tray checkbox reflects reality.
-- Block the network; confirm the card dims, the dot turns amber, the last values
-  stay visible, and the backoff ladder engages.
+- Block the network; confirm the card dims, the indicator reads `STALE`, the last
+  values stay visible, and the backoff ladder engages.
 - Press ⏸; confirm no further requests reach the network (check the tray's
-  "Refresh now" still works once), the header reads `PAUSED`, the card dims, and
-  the state survives an app restart.
+  "Refresh now" still works once), the indicator reads `PAUSED`, the card dims,
+  and the state survives an app restart. After a manual refresh while paused,
+  the numbers update but the indicator **stays** `PAUSED`.
 - Paste the current session's id into the watch row, press **Watch**, and confirm
   the row shows the session's `ai-title` — so the user can tell it is the right one.
+- Click **"Use latest"** while a subagent transcript is the newest file on disk;
+  confirm it fills a real session id, not `agent-<hex>`.
 - Send a prompt that finishes a turn; confirm the chime plays, the card shows the
   pulsing alarm state, and the chime repeats every 30 s until acknowledged. Click
   the card — the alarm stops. (In `tauri dev` the toast is expected to be
   absent; see §6.)
+- Finish a second turn while the first alarm is still ringing; confirm the count
+  goes to 2, the chime does not restart its 30-second cycle, and no second toast
+  appears.
 - **After installing**, repeat the same test and confirm the toast now appears,
   branded as the widget and not as "Windows PowerShell".
 - Confirm the alarm does **not** fire for a turn that ends in a tool call, and
   does **not** fire when a subagent finishes.
 - Hide the widget (tray), then trigger a completion; confirm the chime still
-  plays while the card is hidden.
+  plays while the card is hidden, and that showing the card from the tray
+  acknowledges the alarm.
+- Restart the app with a watch already configured; confirm it re-arms silently
+  and does **not** fire for turns that finished while the app was closed.
 
 ---
 
@@ -812,18 +985,24 @@ Tray itself is core Tauri (`tauri::tray::TrayIconBuilder`), not a plugin.
    from §6 (frameless, transparent, always-on-top, skipTaskbar, 300 × 224).
 2. Implement `key.rs`, `quota.rs`, `settings.rs`, and `main.rs` (setup, tray,
    plugins, the `get_quota` command, the `save_key` command).
-3. Implement `session.rs`: resolve a session id to a transcript path, read the
-   session's `ai-title`, tail the file by byte offset, and implement
-   `is_completion` **exactly** as specified in §6 — including the `text`-block
-   clause, which is the difference between one alarm per turn and two.
+3. Implement `session.rs`: resolve a session id to a **main** transcript path
+   (depth-2 `projects/*/<uuid>.jsonl` only — reject subagent stems), read the
+   session's `ai-title` (last one in the first 1 MB, kept live), tail the file
+   by byte offset (advance by bytes actually read; re-scan a shrunken file with
+   alarms suppressed; flush a parseable trailing buffer after 3 idle ticks; cap
+   the buffer at 8 MB), and implement `is_completion` **exactly** as specified in
+   §6 — including the `text`-block clause, which is the difference between one
+   alarm per turn and two.
 4. Implement `alarm.rs`: synthesise the chime WAV, write it to `%TEMP%`, play it
-   with `PlaySoundW` (the call shape in §7), repeat every 30 s, and raise the
-   `notify-rust` toast once with the widget's AppUserModelID.
+   with `PlaySoundW` (the call shape in §7), repeat every 30 s until
+   acknowledged, and raise the `notify-rust` toast once per alarm episode with
+   the widget's AppUserModelID.
 5. Wire the manual start/stop switch (§6): one persisted `monitoring_enabled`
    boolean, a header button and a tray checkbox bound to it, and a poll loop
    that honours it. "Refresh now" polls once without re-enabling the loop.
 6. Implement the frontend (`main.ts`, `style.css`, `format.ts`), including the
-   setup state, the watch row, the alarm state, and the pause badge.
+   setup state, the watch row (with its five states), the alarm state, and the
+   single status indicator.
 7. Write the tests from §10 (Rust `cargo test` + `node --test`).
 8. Build, run, verify numbers against the console.
 9. Package the NSIS installer, **install it**, and re-verify the toast.
