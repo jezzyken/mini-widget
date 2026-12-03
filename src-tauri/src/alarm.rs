@@ -1,0 +1,448 @@
+//! The alarm: a synthesised chime, a Windows toast, and the state machine
+//! that decides when a new episode starts, when the chime repeats, and when
+//! the user has seen it.
+//!
+//! The chime is generated rather than shipped as a sound file so the widget
+//! stays a single self-contained binary. The toast carries the agent's
+//! answer, so the user can look away from the terminal and still know that
+//! the turn is over.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+/// How long the alarm waits before chiming again.
+pub const REPEAT_INTERVAL: Duration = Duration::from_secs(30);
+
+/// The sample rate of the synthesised chime, in hertz.
+pub const CHIME_SAMPLE_RATE: u32 = 44100;
+
+/// The frequencies of the three notes of the chime, in hertz.
+pub const CHIME_FREQUENCIES: [u32; 3] = [880, 1108, 1318];
+
+/// The length of one note of the chime, in milliseconds.
+pub const CHIME_NOTE_MS: u32 = 120;
+
+/// The silence that separates two notes, in milliseconds.
+///
+/// The silence is carved out of the note it follows rather than appended to
+/// the chime, so the whole chime is three notes long and no more.
+const GAP_MS: u32 = 6;
+
+/// The attack of the note envelope, in milliseconds.
+const ATTACK_MS: u32 = 8;
+
+/// The release of the note envelope, in milliseconds.
+const RELEASE_MS: u32 = 40;
+
+/// The peak amplitude of the chime, as a fraction of the 16-bit range.
+///
+/// The sum of the three notes is never louder than this, so the samples
+/// cannot clip.
+const AMPLITUDE: f64 = 0.5;
+
+/// The application id the toast is branded with.
+const APP_ID: &str = "com.minimaxusage.widget";
+
+/// Whether the application id has already been set for this process.
+///
+/// Setting it is a one-off side effect of the process, not of the widget.
+static APP_ID_SET: AtomicBool = AtomicBool::new(false);
+
+/// The number of samples of one note.
+fn note_samples() -> usize {
+    CHIME_NOTE_MS as usize * CHIME_SAMPLE_RATE as usize / 1000
+}
+
+/// The number of silent samples that follow a note.
+fn gap_samples() -> usize {
+    GAP_MS as usize * CHIME_SAMPLE_RATE as usize / 1000
+}
+
+/// Synthesises the alarm chime as a 16-bit mono PCM WAV file.
+///
+/// The file is a standard 44-byte RIFF/WAVE header followed by the samples:
+/// one channel, 44 100 hertz, 88 200 bytes per second, two bytes per frame.
+/// Each of the three notes is a sine wave with an envelope that fades in over
+/// the first [`ATTACK_MS`] milliseconds and fades out over the last
+/// [`RELEASE_MS`] milliseconds.
+///
+/// The silence between two notes comes *out of* the note that precedes it:
+/// one note is [`CHIME_NOTE_MS`] milliseconds long in total, of which the
+/// last [`GAP_MS`] are silent. The three notes therefore last exactly
+/// `3 * 120 ms` — 15 876 samples — and the chime has no trailing silence
+/// beyond the notes themselves.
+pub fn synthesise_chime() -> Vec<u8> {
+    let tone_samples = note_samples() - gap_samples();
+    let mut samples: Vec<i16> = Vec::with_capacity(CHIME_FREQUENCIES.len() * note_samples());
+
+    for frequency in CHIME_FREQUENCIES {
+        for index in 0..tone_samples {
+            let phase = 2.0
+                * std::f64::consts::PI
+                * frequency as f64
+                * index as f64
+                / CHIME_SAMPLE_RATE as f64;
+            samples.push((phase.sin() * AMPLITUDE * envelope(index, tone_samples) * i16::MAX as f64)
+                as i16);
+        }
+        // The gap is the tail of the note, not an extra: the note lasts
+        // CHIME_NOTE_MS milliseconds either way.
+        samples.extend(std::iter::repeat_n(0i16, gap_samples()));
+    }
+
+    let mut wav = wav_header(samples.len());
+    wav.extend(samples.iter().flat_map(|sample| sample.to_le_bytes()));
+    wav
+}
+
+/// The amplitude envelope of one note, in the range 0.0 to 1.0.
+///
+/// The envelope ramps up over the first [`ATTACK_MS`] milliseconds and ramps
+/// down over the last [`RELEASE_MS`] milliseconds of the tone.
+fn envelope(index: usize, tone_samples: usize) -> f64 {
+    let attack = ATTACK_MS as usize * CHIME_SAMPLE_RATE as usize / 1000;
+    let release = RELEASE_MS as usize * CHIME_SAMPLE_RATE as usize / 1000;
+
+    if index < attack {
+        index as f64 / attack as f64
+    } else if index >= tone_samples - release {
+        (tone_samples - index) as f64 / release as f64
+    } else {
+        1.0
+    }
+}
+
+/// Builds the 44-byte RIFF/WAVE header of a 16-bit mono PCM file.
+fn wav_header(sample_count: usize) -> Vec<u8> {
+    let data_size = (sample_count * 2) as u32;
+
+    let mut header = Vec::with_capacity(44);
+    header.extend_from_slice(b"RIFF");
+    header.extend_from_slice(&(36 + data_size).to_le_bytes());
+    header.extend_from_slice(b"WAVE");
+    header.extend_from_slice(b"fmt ");
+    header.extend_from_slice(&16u32.to_le_bytes());
+    // The PCM format tag.
+    header.extend_from_slice(&1u16.to_le_bytes());
+    // One channel.
+    header.extend_from_slice(&1u16.to_le_bytes());
+    header.extend_from_slice(&CHIME_SAMPLE_RATE.to_le_bytes());
+    header.extend_from_slice(&(CHIME_SAMPLE_RATE * 2).to_le_bytes());
+    // The frame size: one channel of 16-bit samples.
+    header.extend_from_slice(&2u16.to_le_bytes());
+    header.extend_from_slice(&16u16.to_le_bytes());
+    header.extend_from_slice(b"data");
+    header.extend_from_slice(&data_size.to_le_bytes());
+    header
+}
+
+/// The path the chime is written to: `%TEMP%\minimax-widget-chime.wav`.
+pub fn chime_path() -> PathBuf {
+    std::env::temp_dir().join("minimax-widget-chime.wav")
+}
+
+/// Writes the synthesised chime to `path`.
+pub fn write_chime(path: &Path) -> Result<(), String> {
+    std::fs::write(path, synthesise_chime())
+        .map_err(|error| format!("failed to write {}: {error}", path.display()))
+}
+
+/// Plays the WAV file at `path` without blocking the caller.
+pub fn play_chime(path: &Path) -> Result<(), String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FILENAME};
+
+    let wide: Vec<u16> = path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let played =
+        unsafe { PlaySoundW(PCWSTR(wide.as_ptr()), None, SND_FILENAME | SND_ASYNC) }.as_bool();
+    if !played {
+        return Err(format!("PlaySoundW failed for {}", path.display()));
+    }
+    Ok(())
+}
+
+/// Brands this process with the widget's application id.
+///
+/// Without it, `notify-rust` falls back to the PowerShell application id and
+/// the toast is branded "Windows PowerShell". The call is idempotent and
+/// happens at most once per process; its error is reported rather than
+/// swallowed, because a failure here is the difference between a toast and no
+/// toast at all.
+pub fn ensure_app_id() -> Result<(), String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+
+    if APP_ID_SET.load(Ordering::Acquire) {
+        return Ok(());
+    }
+
+    let wide: Vec<u16> = APP_ID.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe { SetCurrentProcessExplicitAppUserModelID(PCWSTR(wide.as_ptr())) }
+        .map_err(|error| format!("failed to set the application id: {error}"))?;
+
+    APP_ID_SET.store(true, Ordering::Release);
+    Ok(())
+}
+
+/// Shows a Windows toast with `title` and `body`.
+///
+/// The toast is branded with the widget's application id; see
+/// [`ensure_app_id`].
+pub fn show_toast(title: &str, body: &str) -> Result<(), String> {
+    ensure_app_id()?;
+
+    notify_rust::Notification::new()
+        .app_id(APP_ID)
+        .summary(title)
+        .body(body)
+        .show()
+        .map_err(|error| format!("failed to show the toast: {error}"))?;
+
+    Ok(())
+}
+
+/// A stretch of agent turns that the user has not acknowledged yet.
+///
+/// An episode starts when the agent finishes a turn while no episode is
+/// ringing, and it ends when the user acknowledges it. While it rings, the
+/// chime repeats every [`REPEAT_INTERVAL`] and every further turn is counted
+/// but does not restart the interval: the user is not being chased away by
+/// the first turn, but the alarm does not go quiet while the agent keeps
+/// working either.
+pub struct AlarmEpisode {
+    /// How many turns have finished since the episode started.
+    turns: u32,
+    /// Whether the alarm is ringing.
+    ringing: bool,
+    /// When the chime last played.
+    last_chime: Option<Instant>,
+    /// The title of the session that is ringing.
+    title: Option<String>,
+    /// The excerpt of the last turn that finished.
+    excerpt: String,
+}
+
+impl AlarmEpisode {
+    /// Creates an episode that is not ringing.
+    pub fn new() -> Self {
+        AlarmEpisode {
+            turns: 0,
+            ringing: false,
+            last_chime: None,
+            title: None,
+            excerpt: String::new(),
+        }
+    }
+
+    /// Whether the alarm is ringing.
+    pub fn is_ringing(&self) -> bool {
+        self.ringing
+    }
+
+    /// How many turns have finished since the episode started.
+    pub fn turns(&self) -> u32 {
+        self.turns
+    }
+
+    /// The title of the session that is ringing.
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+
+    /// The excerpt of the last turn that finished.
+    pub fn excerpt(&self) -> &str {
+        &self.excerpt
+    }
+
+    /// Records that a turn has finished at `now`.
+    ///
+    /// Returns `true` when the episode starts, which is the moment the toast
+    /// is shown. A turn that finishes while the episode is already ringing
+    /// only bumps the turn count: it leaves the chime interval alone, so the
+    /// thirty-second grid is not pushed out by every new turn.
+    ///
+    /// The timestamp is not used by the state machine itself — the chime grid
+    /// hangs off the last chime, not off the last turn — but it is part of the
+    /// interface so that the caller can hand over the same instant it uses
+    /// for [`AlarmEpisode::due`].
+    pub fn fire(&mut self, title: Option<String>, excerpt: String, _now: Instant) -> bool {
+        self.title = title;
+        self.excerpt = excerpt;
+
+        if self.ringing {
+            self.turns += 1;
+            return false;
+        }
+
+        self.ringing = true;
+        self.turns = 1;
+        self.last_chime = None;
+        true
+    }
+
+    /// Whether the chime is due at `now`.
+    ///
+    /// The chime is due when the alarm is ringing and either it has never
+    /// played, or [`REPEAT_INTERVAL`] has passed since it last played.
+    pub fn due(&self, now: Instant) -> bool {
+        if !self.ringing {
+            return false;
+        }
+
+        match self.last_chime {
+            Some(last) => now.saturating_duration_since(last) >= REPEAT_INTERVAL,
+            None => true,
+        }
+    }
+
+    /// Records that the chime played at `now`.
+    pub fn mark_chimed(&mut self, now: Instant) {
+        self.last_chime = Some(now);
+    }
+
+    /// Ends the episode: the alarm stops ringing and everything about it is
+    /// forgotten.
+    pub fn acknowledge(&mut self) {
+        self.ringing = false;
+        self.turns = 0;
+        self.last_chime = None;
+        self.title = None;
+        self.excerpt.clear();
+    }
+}
+
+impl Default for AlarmEpisode {
+    fn default() -> Self {
+        AlarmEpisode::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The offset of the data chunk size in a RIFF/WAVE header.
+    const DATA_SIZE_OFFSET: usize = 40;
+
+    /// The offset of the RIFF chunk size in a RIFF/WAVE header.
+    const RIFF_SIZE_OFFSET: usize = 4;
+
+    /// Reads the little-endian u32 at `offset`.
+    fn u32_at(bytes: &[u8], offset: usize) -> u32 {
+        u32::from_le_bytes(
+            bytes[offset..offset + 4]
+                .try_into()
+                .expect("the header is long enough"),
+        )
+    }
+
+    #[test]
+    fn chime_starts_with_a_riff_header() {
+        let chime = synthesise_chime();
+
+        assert_eq!(&chime[0..4], b"RIFF");
+        assert_eq!(&chime[8..12], b"WAVE");
+    }
+
+    #[test]
+    fn chime_declares_its_data_length() {
+        let chime = synthesise_chime();
+
+        assert_eq!(
+            u32_at(&chime, DATA_SIZE_OFFSET) as usize,
+            chime.len() - 44,
+            "the data chunk size must match the samples that follow"
+        );
+        assert_eq!(
+            u32_at(&chime, RIFF_SIZE_OFFSET) as usize,
+            chime.len() - 8,
+            "the RIFF size must match the whole file minus the size field"
+        );
+    }
+
+    #[test]
+    fn chime_is_audible() {
+        let chime = synthesise_chime();
+
+        let samples = &chime[44..];
+        assert!(!samples.is_empty(), "the chime must carry samples");
+        assert!(
+            samples.chunks_exact(2).any(|pair| pair != [0, 0]),
+            "the chime must not be silent"
+        );
+    }
+
+    #[test]
+    fn chime_has_the_expected_duration() {
+        let chime = synthesise_chime();
+
+        let samples = (chime.len() - 44) / 2;
+        assert_eq!(samples, 15876);
+        assert_eq!(samples, 3 * CHIME_NOTE_MS as usize * CHIME_SAMPLE_RATE as usize / 1000);
+    }
+
+    #[test]
+    fn fire_starts_an_episode() {
+        let mut episode = AlarmEpisode::new();
+        let now = Instant::now();
+
+        let started = episode.fire(Some("Session".to_owned()), "Done.".to_owned(), now);
+
+        assert!(started);
+        assert!(episode.is_ringing());
+        assert_eq!(episode.turns(), 1);
+        assert_eq!(episode.title(), Some("Session"));
+        assert_eq!(episode.excerpt(), "Done.");
+    }
+
+    #[test]
+    fn second_fire_does_not_restart_the_timer() {
+        let mut episode = AlarmEpisode::new();
+        let t0 = Instant::now();
+
+        episode.fire(None, "first".to_owned(), t0);
+        episode.mark_chimed(t0);
+
+        let started = episode.fire(None, "second".to_owned(), t0 + Duration::from_secs(5));
+
+        assert!(!started, "the episode is already ringing");
+        assert_eq!(episode.turns(), 2);
+        assert!(!episode.due(t0 + Duration::from_secs(20)));
+        assert!(episode.due(t0 + Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn due_is_false_when_not_ringing() {
+        let episode = AlarmEpisode::new();
+
+        assert!(!episode.due(Instant::now()));
+    }
+
+    #[test]
+    fn acknowledge_clears_everything() {
+        let mut episode = AlarmEpisode::new();
+
+        episode.fire(Some("Session".to_owned()), "Done.".to_owned(), Instant::now());
+        episode.acknowledge();
+
+        assert!(!episode.is_ringing());
+        assert_eq!(episode.turns(), 0);
+        assert!(episode.excerpt().is_empty());
+        assert_eq!(episode.title(), None);
+        assert!(!episode.due(Instant::now()));
+    }
+
+    #[test]
+    fn toast_failure_is_reported_not_panicked() {
+        // Windows may drop the toast; either answer is fine. The point is
+        // that the call returns instead of panicking.
+        let _ = show_toast("MiniMax Usage Widget", "The agent has finished.");
+    }
+}
+

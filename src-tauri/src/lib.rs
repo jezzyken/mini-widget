@@ -5,6 +5,7 @@
 //! `opener:default` capability is backed by a live plugin. The widget's own
 //! state, commands and background loops are added in later tasks.
 
+pub mod alarm;
 pub mod key;
 pub mod quota;
 pub mod session;
