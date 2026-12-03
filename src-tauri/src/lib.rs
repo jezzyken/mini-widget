@@ -93,7 +93,16 @@ fn spawn_poll_loop(app: AppHandle) {
             let state = app.state::<AppState>();
             let now = Instant::now();
 
-            let enabled = state.monitor.lock().unwrap().controller.is_enabled();
+            // The monitoring flag and the ladder are read under one lock, so
+            // a pause that lands between the two reads cannot let a request
+            // out after the user paused.
+            let (enabled, failures) = {
+                let monitor = state.monitor.lock().unwrap();
+                (
+                    monitor.controller.is_enabled(),
+                    monitor.controller.failures(),
+                )
+            };
             if !enabled {
                 // Paused: no request, and the backoff ladder is left alone.
                 continue;
@@ -102,7 +111,7 @@ fn spawn_poll_loop(app: AppHandle) {
             // The ladder was reset — the user turned the monitoring back on,
             // or a refresh succeeded — so a pending backoff no longer
             // applies.
-            if state.monitor.lock().unwrap().controller.failures() == 0 {
+            if failures == 0 {
                 backoff_until = None;
             }
 
@@ -130,15 +139,14 @@ fn spawn_poll_loop(app: AppHandle) {
                     emit_view(&app, &state.build_view(now));
                 }
                 Err(error) => {
-                    {
+                    let delay = {
                         let mut monitor = state.monitor.lock().unwrap();
                         monitor.last_error = Some(error);
                         // A failed poll means the value on screen is no longer
                         // live, even if the last good poll was recent.
                         monitor.last_ok = None;
-                        monitor.controller.record_failure();
-                    }
-                    let delay = state.monitor.lock().unwrap().controller.next_delay();
+                        monitor.controller.record_failure()
+                    };
                     backoff_until = Some(now + delay);
                     emit_view(&app, &state.build_view(now));
                 }
@@ -158,72 +166,77 @@ fn spawn_watch_loop(app: AppHandle) {
             let state = app.state::<AppState>();
             let now = Instant::now();
 
-            // Nothing is being watched: the runtime is left alone entirely.
-            if state.watch.lock().unwrap().tailer.is_none() {
-                continue;
-            }
-
-            // The runtime owns the tailer, which is neither `Clone` nor
-            // `Debug`, so the whole struct is moved out of the mutex for the
-            // duration of the tick and put back afterwards.
-            let mut runtime = {
-                let mut watch = state.watch.lock().unwrap();
-                std::mem::take(&mut *watch)
-            };
-
             let mut changed = false;
-            let mut new_episode: Option<String> = None;
+            // The completions are collected while the watch lock is held and
+            // fired after it is released, so the alarm lock is never taken
+            // while the watch lock is.
+            let mut completions: Vec<(Option<String>, String)> = Vec::new();
 
-            if let Some(tailer) = runtime.tailer.as_mut() {
-                let result = tailer.poll();
+            {
+                // The runtime stays inside the mutex for the whole tick and
+                // is mutated in place. A `watch_session` that arrives while
+                // the transcript is being read waits for the lock and then
+                // writes its watch, instead of having it overwritten by a
+                // stale runtime.
+                let mut watch = state.watch.lock().unwrap();
 
-                if result.missing {
-                    if runtime.state != WatchState::Ended {
-                        runtime.state = WatchState::Ended;
-                        changed = true;
-                    }
-                } else if !result.reset {
-                    // `reset` marks the lines of a poll as history: they are
-                    // ignored for this poll only, and the next poll is
-                    // processed normally.
-                    for line in &result.lines {
-                        if let Some(title) = session::title_from_line(line) {
-                            runtime.title = Some(title);
+                // Nothing is being watched: the runtime is left alone.
+                let polled = watch.tailer.as_mut().map(|tailer| tailer.poll());
+
+                if let Some(result) = polled {
+                    if result.missing {
+                        // The transcript is gone: the session ended. The
+                        // tailer stays in place and the alarm is untouched.
+                        if watch.state != WatchState::Ended {
+                            watch.state = WatchState::Ended;
                             changed = true;
                         }
+                    } else if !result.reset {
+                        // `reset` marks the lines of a poll as history: they
+                        // are ignored for this poll only, and the next poll
+                        // is processed normally.
+                        for line in &result.lines {
+                            if let Some(title) = session::title_from_line(line) {
+                                watch.title = Some(title);
+                                changed = true;
+                            }
 
-                        if let Some(completion) = session::completion_from_line(line) {
-                            let title = runtime.title.clone();
-                            let excerpt = completion.excerpt;
-                            let fired = {
-                                let mut alarm = state.alarm.lock().unwrap();
-                                let fired = alarm.fire(title, excerpt.clone(), now);
-                                if fired {
-                                    // The chime played below is this
-                                    // episode's first chime, so the thirty
-                                    // second grid starts here rather than
-                                    // with the alarm loop's next tick.
-                                    alarm.mark_chimed(now);
-                                }
-                                fired
-                            };
-                            changed = true;
-                            if fired {
-                                new_episode = Some(excerpt);
+                            if let Some(completion) = session::completion_from_line(line) {
+                                completions.push((watch.title.clone(), completion.excerpt));
+                                changed = true;
                             }
                         }
                     }
                 }
             }
 
-            {
-                let mut watch = state.watch.lock().unwrap();
-                *watch = runtime;
+            // The watch lock is released here: the alarm is fired without it.
+            let mut new_episode: Option<String> = None;
+
+            for (title, excerpt) in completions {
+                let fired = {
+                    let mut alarm = state.alarm.lock().unwrap();
+                    let fired = alarm.fire(title, excerpt.clone(), now);
+                    if fired {
+                        // The chime played below is this episode's first
+                        // chime, so the thirty second grid starts here
+                        // rather than with the alarm loop's next tick.
+                        alarm.mark_chimed(now);
+                    }
+                    fired
+                };
+                if fired {
+                    new_episode = Some(excerpt);
+                }
             }
 
             if let Some(excerpt) = new_episode {
                 let _ = alarm::play_chime(&alarm::chime_path());
-                let _ = alarm::show_toast("Claude session finished", &excerpt);
+                // A toast that cannot be shown is the difference between
+                // "the user was told" and silence, so it is logged.
+                if let Err(error) = alarm::show_toast("Claude session finished", &excerpt) {
+                    eprintln!("widget: could not show the toast: {error}");
+                }
             }
 
             if changed {
@@ -323,7 +336,10 @@ fn set_monitoring(app: AppHandle, enabled: bool) -> WidgetState {
 }
 
 /// Starts watching a Claude session.
-#[tauri::command]
+///
+/// The command is marked `async` so that the directory scan and the read of
+/// the transcript happen off the main thread.
+#[tauri::command(async)]
 fn watch_session(app: AppHandle, session_id: String) -> Result<WidgetState, String> {
     {
         let state = app.state::<AppState>();
@@ -375,9 +391,11 @@ fn ack_alarm(app: AppHandle) -> WidgetState {
 }
 
 /// The id of the most recent Claude session.
-#[tauri::command]
-fn latest_session_id(app: AppHandle) -> Option<String> {
-    let _ = app;
+///
+/// The command is marked `async` so that the directory scan happens off the
+/// main thread.
+#[tauri::command(async)]
+fn latest_session_id(_app: AppHandle) -> Option<String> {
     session::latest_session_id(&session::projects_root())
 }
 
@@ -396,7 +414,19 @@ async fn refresh_now(app: AppHandle) -> Result<(), String> {
         .clone()
         .ok_or_else(|| "no MiniMax API key is configured".to_string())?;
 
-    let quota = quota::fetch(&key).await?;
+    let quota = match quota::fetch(&key).await {
+        Ok(quota) => quota,
+        Err(error) => {
+            // A failed refresh means the value on screen is no longer live,
+            // exactly as a failed poll does.
+            {
+                let mut monitor = state.monitor.lock().unwrap();
+                monitor.last_error = Some(error.clone());
+                monitor.last_ok = None;
+            }
+            return Err(error);
+        }
+    };
 
     let now = Instant::now();
     {
