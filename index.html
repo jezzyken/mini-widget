@@ -19,6 +19,9 @@
         <button id="monitor-toggle" type="button" title="Pause or resume monitoring">&#9208;</button>
       </div>
 
+      <p id="status" class="status is-hidden"></p>
+      <p id="key-note" class="key-note is-hidden"></p>
+
       <div id="rows"></div>
 
       <div id="watch-row" class="watch-row">
@@ -44,6 +47,7 @@
         <span class="setup-hint">Enter your MiniMax Token Plan key (sk-cp-…)</span>
         <input id="key-input" type="password" placeholder="sk-cp-..." autocomplete="off" />
         <button id="save-key" type="submit">Save</button>
+        <span id="key-error" class="key-error is-hidden"></span>
       </form>
     </div>
   </body>

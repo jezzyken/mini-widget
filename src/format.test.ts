@@ -1,6 +1,6 @@
-// @ts-ignore -- node built-in types are not installed in this project
+// @ts-expect-error -- `node:test` has no type declarations: @types/node is not installed
 import { test } from 'node:test'
-// @ts-ignore -- node built-in types are not installed in this project
+// @ts-expect-error -- `node:assert/strict` has no type declarations: @types/node is not installed
 import assert from 'node:assert/strict'
 import { formatDuration } from './format.ts'
 
@@ -18,4 +18,10 @@ test('clamps negatives to zero', () => {
 })
 test('clamps beyond seven days', () => {
   assert.equal(formatDuration(8 * 24 * 60 * 60 * 1000), '7d 0h')
+})
+test('formats exactly one day', () => {
+  assert.equal(formatDuration(1440 * 60 * 1000), '1d 0h')
+})
+test('formats one minute below a day', () => {
+  assert.equal(formatDuration(1440 * 60 * 1000 - 60 * 1000), '23h 59m')
 })

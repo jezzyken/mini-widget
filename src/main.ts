@@ -1,34 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { formatDuration } from "./format";
+import { barClass, effectivePercent, type RowView } from "./quota";
+import { watchRow, type AlarmView, type WatchView } from "./watch-row";
 
 type Indicator = "live" | "paused" | "stale" | "no_data";
-type WatchState =
-  | "not_watched"
-  | "watching"
-  | "alarm"
-  | "ended"
-  | "not_found";
-
-interface RowView {
-  label: string;
-  remaining_percent: number;
-  exhausted: boolean;
-  resets_in_ms: number;
-}
-
-interface WatchView {
-  state: WatchState;
-  short_id: string | null;
-  title: string | null;
-  turns: number;
-}
-
-interface AlarmView {
-  turns: number;
-  title: string | null;
-  excerpt: string;
-}
 
 interface WidgetState {
   indicator: Indicator;
@@ -38,6 +14,8 @@ interface WidgetState {
   alarm: AlarmView | null;
   has_key: boolean;
   monitoring: boolean;
+  error: string | null;
+  key_source: string | null;
 }
 
 const INDICATOR_LABELS: Record<Indicator, string> = {
@@ -47,6 +25,9 @@ const INDICATOR_LABELS: Record<Indicator, string> = {
   no_data: "NO DATA",
 };
 
+/** The note that names the source of the API key in use. */
+const ENV_KEY_NOTE = "using MINIMAX_WIDGET_KEY";
+
 let current: WidgetState | null = null;
 let receivedAt = Date.now();
 
@@ -54,9 +35,12 @@ const card = document.getElementById("card") as HTMLElement;
 const indicatorEl = document.getElementById("indicator") as HTMLElement;
 const indicatorLabel = document.getElementById("indicator-label") as HTMLElement;
 const monitorToggle = document.getElementById("monitor-toggle") as HTMLButtonElement;
+const statusEl = document.getElementById("status") as HTMLElement;
+const keyNoteEl = document.getElementById("key-note") as HTMLElement;
 const rowsEl = document.getElementById("rows") as HTMLElement;
 const setupEl = document.getElementById("setup") as HTMLElement;
 const keyInput = document.getElementById("key-input") as HTMLInputElement;
+const keyErrorEl = document.getElementById("key-error") as HTMLElement;
 
 const watchRowEl = document.getElementById("watch-row") as HTMLElement;
 const watchLabelEl = document.getElementById("watch-label") as HTMLElement;
@@ -73,6 +57,7 @@ const stopAlarmBtnEl = document.getElementById("stop-alarm-btn") as HTMLButtonEl
 const countdownEls = new Map<string, HTMLElement>();
 const percentEls = new Map<string, HTMLElement>();
 const rowEls = new Map<string, HTMLElement>();
+const fillEls = new Map<string, HTMLElement>();
 
 /** The last error the watch row shows, until the next watch attempt. */
 let watchError: string | null = null;
@@ -82,15 +67,9 @@ function setVisible(element: HTMLElement, visible: boolean): void {
   element.classList.toggle("is-hidden", !visible);
 }
 
-/** The percentage actually drawn: an exhausted row is drawn as a 0 % red bar. */
-function effectivePercent(row: RowView): number {
-  return row.exhausted ? 0 : row.remaining_percent;
-}
-
-function barClass(percent: number): string {
-  if (percent >= 50) return "green";
-  if (percent >= 20) return "amber";
-  return "red";
+/** The message of a failed call, as text. */
+function errorText(error: unknown): string {
+  return typeof error === "string" ? error : String(error);
 }
 
 function remainingMs(row: RowView): number {
@@ -98,8 +77,11 @@ function remainingMs(row: RowView): number {
 }
 
 function renderRow(key: string, row: RowView): void {
+  // The colour of the bar is the row's own percentage. A window that has
+  // rolled over keeps the colour it had, but shows no fill: its number is
+  // no longer true.
   const percent = effectivePercent(row);
-  const remaining = remainingMs(row);
+  const fillPercent = row.over ? 0 : percent;
 
   const rowEl = document.createElement("div");
   rowEl.className = "row";
@@ -114,13 +96,13 @@ function renderRow(key: string, row: RowView): void {
   const bar = document.createElement("div");
   bar.className = `bar ${barClass(percent)}`;
   const fill = document.createElement("i");
-  fill.style.width = `${percent}%`;
+  fill.style.width = `${fillPercent}%`;
   bar.append(fill);
 
   const percentEl = document.createElement("span");
   percentEl.className = "row-percent";
   percentEl.textContent = `${percent}%`;
-  if (remaining <= 0) {
+  if (row.over) {
     percentEl.textContent = "";
     rowEl.classList.add("resetting");
   }
@@ -130,7 +112,9 @@ function renderRow(key: string, row: RowView): void {
   const countdown = document.createElement("div");
   countdown.className = "row-countdown";
   countdown.textContent =
-    remaining <= 0 ? "resetting…" : `resets in ${formatDuration(remaining)}`;
+    row.over || remainingMs(row) <= 0
+      ? "resetting…"
+      : `resets in ${formatDuration(remainingMs(row))}`;
 
   rowEl.append(main, countdown);
   rowsEl.append(rowEl);
@@ -138,6 +122,7 @@ function renderRow(key: string, row: RowView): void {
   rowEls.set(key, rowEl);
   percentEls.set(key, percentEl);
   countdownEls.set(key, countdown);
+  fillEls.set(key, fill);
 }
 
 function renderRows(state: WidgetState): void {
@@ -145,6 +130,7 @@ function renderRows(state: WidgetState): void {
   countdownEls.clear();
   percentEls.clear();
   rowEls.clear();
+  fillEls.clear();
 
   if (state.interval) renderRow("interval", state.interval);
   if (state.weekly) renderRow("weekly", state.weekly);
@@ -155,7 +141,7 @@ function renderRows(state: WidgetState): void {
  * puts into its messages.
  */
 function watchErrorText(error: unknown): string {
-  const message = typeof error === "string" ? error : String(error);
+  const message = errorText(error);
   if (message.includes("not a session id")) return "not a session id";
   if (message.includes("session not found")) return "session not found";
   return message;
@@ -164,73 +150,27 @@ function watchErrorText(error: unknown): string {
 /**
  * Renders the watch row.
  *
- * The alarm wins over every other watch state: while it rings the row shows
- * the alarm and the Stop button, whatever the watch itself is doing. The
- * error message of a failed watch attempt is shown next to it, so that a
- * failed attempt never hides the session that is still being watched.
+ * The rules live in `watch-row.ts`; this only puts what they decide on the
+ * screen.
  */
 function renderWatch(view: WatchView, alarm: AlarmView | null): void {
-  watchRowEl.classList.toggle("alarming", alarm !== null);
+  const row = watchRow(view, alarm, watchError);
 
-  setVisible(watchLabelEl, false);
-  setVisible(watchSessionEl, false);
-  setVisible(sessionInputEl, false);
-  setVisible(watchBtnEl, false);
-  setVisible(watchAgainBtnEl, false);
-  setVisible(latestBtnEl, false);
-  setVisible(unwatchBtnEl, false);
-  setVisible(stopAlarmBtnEl, false);
-  setVisible(watchErrorEl, false);
+  watchRowEl.classList.toggle("alarming", row.alarming);
 
-  if (alarm) {
-    watchLabelEl.textContent = `🔔 ALARM — ${alarm.turns} turns finished`;
-    watchSessionEl.textContent = alarm.title ?? view.short_id ?? "session";
-    setVisible(watchLabelEl, true);
-    setVisible(watchSessionEl, true);
-    setVisible(stopAlarmBtnEl, true);
-  } else {
-    switch (view.state) {
-      case "not_watched":
-        setVisible(sessionInputEl, true);
-        setVisible(watchBtnEl, true);
-        setVisible(latestBtnEl, true);
-        break;
-      case "watching":
-        watchLabelEl.textContent = `${view.short_id ?? "session"} · listening`;
-        setVisible(watchLabelEl, true);
-        if (view.title) {
-          watchSessionEl.textContent = view.title;
-          setVisible(watchSessionEl, true);
-        }
-        setVisible(unwatchBtnEl, true);
-        break;
-      case "ended":
-        watchLabelEl.textContent = "session ended";
-        setVisible(watchLabelEl, true);
-        setVisible(sessionInputEl, true);
-        setVisible(watchAgainBtnEl, true);
-        break;
-      case "not_found":
-        watchLabelEl.textContent = "session not found";
-        setVisible(watchLabelEl, true);
-        setVisible(sessionInputEl, true);
-        setVisible(watchBtnEl, true);
-        setVisible(latestBtnEl, true);
-        break;
-      case "alarm":
-        // The backend reports "alarm" only while the alarm rings, and then
-        // the alarm payload is never null. This branch is a safety net.
-        watchLabelEl.textContent = `🔔 ALARM — ${view.turns} turns finished`;
-        setVisible(watchLabelEl, true);
-        setVisible(stopAlarmBtnEl, true);
-        break;
-    }
-  }
+  watchLabelEl.textContent = row.label ?? "";
+  watchSessionEl.textContent = row.session ?? "";
+  watchErrorEl.textContent = row.error ?? "";
+  setVisible(watchLabelEl, row.label !== null);
+  setVisible(watchSessionEl, row.session !== null);
+  setVisible(watchErrorEl, row.error !== null);
 
-  if (watchError) {
-    watchErrorEl.textContent = watchError;
-    setVisible(watchErrorEl, true);
-  }
+  setVisible(sessionInputEl, row.input);
+  setVisible(watchBtnEl, row.buttons.includes("watch"));
+  setVisible(watchAgainBtnEl, row.buttons.includes("watch_again"));
+  setVisible(latestBtnEl, row.buttons.includes("latest"));
+  setVisible(unwatchBtnEl, row.buttons.includes("unwatch"));
+  setVisible(stopAlarmBtnEl, row.buttons.includes("stop_alarm"));
 }
 
 /**
@@ -255,11 +195,22 @@ function renderWatchRow(): void {
  */
 function startWatch(): void {
   const sessionId = sessionInputEl.value.trim();
+  if (!sessionId) {
+    // The backend refuses an empty id as well; the card says why.
+    watchError = "enter a session id first";
+    renderWatchRow();
+    return;
+  }
+
   watchError = null;
   renderWatchRow();
 
   invoke<WidgetState>("watch_session", { sessionId })
-    .then(applyState)
+    .then((state) => {
+      // The watch was taken: the message of an earlier failure is gone.
+      watchError = null;
+      applyState(state);
+    })
     .catch((error: unknown) => {
       watchError = watchErrorText(error);
       renderWatchRow();
@@ -276,6 +227,17 @@ function render(state: WidgetState): void {
   monitorToggle.title = state.monitoring ? "Pause monitoring" : "Resume monitoring";
 
   setupEl.style.display = state.has_key ? "none" : "flex";
+
+  // The error is shown under the indicator. The window's title carries the
+  // same text, so the failure is visible even when the card is hidden.
+  statusEl.textContent = state.error ?? "";
+  setVisible(statusEl, state.error !== null);
+
+  // The source of the key is named, so that the environment variable does
+  // not silently override the key the user saved.
+  const note = state.key_source === "environment" ? ENV_KEY_NOTE : "";
+  keyNoteEl.textContent = note;
+  setVisible(keyNoteEl, note !== "");
 
   renderRows(state);
   renderWatch(state.watch, state.alarm);
@@ -294,11 +256,14 @@ function tick(): void {
     if (!countdown) continue;
 
     const remaining = remainingMs(row);
-    if (remaining <= 0) {
-      // The window has rolled over: show "resetting…" and no percentage.
+    if (row.over || remaining <= 0) {
+      // The window has rolled over: show "resetting…", no percentage and no
+      // fill, because the number the bar carried is no longer true.
       countdown.textContent = "resetting…";
       const percentEl = percentEls.get(key);
       if (percentEl) percentEl.textContent = "";
+      const fill = fillEls.get(key);
+      if (fill) fill.style.width = "0%";
       rowEls.get(key)?.classList.add("resetting");
     } else {
       countdown.textContent = `resets in ${formatDuration(remaining)}`;
@@ -328,12 +293,22 @@ setupEl.addEventListener("submit", (event) => {
       // The key is never shown again: the field is emptied as soon as the
       // key has been stored.
       keyInput.value = "";
+      keyErrorEl.textContent = "";
+      setVisible(keyErrorEl, false);
       applyState(state);
+
+      // The card shows the usage of the key that was just saved, without
+      // waiting for the next poll.
+      invoke<WidgetState>("refresh_now")
+        .then(applyState)
+        .catch(() => undefined);
     })
     // `save_key` is the one command that fails with a message (a rejected
-    // key); the other two always succeed. The error is logged rather than
-    // swallowed so a failed save is not silent.
-    .catch((error: unknown) => console.error("save_key failed", error));
+    // key); the failure is shown in the setup row, where the user is.
+    .catch((error: unknown) => {
+      keyErrorEl.textContent = errorText(error);
+      setVisible(keyErrorEl, true);
+    });
 });
 
 watchBtnEl.addEventListener("click", startWatch);
@@ -350,12 +325,20 @@ latestBtnEl.addEventListener("click", () => {
       // The field is filled in only: the watcher is not armed.
       sessionInputEl.value = sessionId;
     })
-    .catch(() => undefined);
+    .catch((error: unknown) => {
+      // A failed call is not the same as "there is no session yet".
+      watchError = `could not look for the latest session: ${errorText(error)}`;
+      renderWatchRow();
+    });
 });
 
 unwatchBtnEl.addEventListener("click", () => {
   invoke<WidgetState>("unwatch_session")
-    .then(applyState)
+    .then((state) => {
+      // The watch is gone, and so is the message of its last failure.
+      watchError = null;
+      applyState(state);
+    })
     .catch(() => undefined);
 });
 
@@ -371,6 +354,10 @@ stopAlarmBtnEl.addEventListener("click", () => {
 // ever generated on a drag region. A `mousedown` listener on `#card` runs
 // before the document's bubble-phase listener, so it always fires.
 card.addEventListener("mousedown", () => {
+  // Nothing is ringing: there is nothing to acknowledge, and the call would
+  // cost a round trip on every click.
+  if (!current?.alarm) return;
+
   invoke<WidgetState>("ack_alarm")
     .then(applyState)
     .catch(() => undefined);

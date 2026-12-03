@@ -102,6 +102,27 @@ body {
   background: rgba(255, 255, 255, 0.12);
 }
 
+/* ---------- status ---------- */
+
+.status,
+.key-note {
+  flex: 0 0 auto;
+  margin: 0;
+  font-size: 10px;
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.status {
+  color: #f85149;
+}
+
+.key-note {
+  color: #7c7c84;
+}
+
 /* ---------- quota rows ---------- */
 
 #rows {
@@ -291,6 +312,12 @@ body {
   flex: 1 0 100%;
   font-size: 10px;
   color: #7c7c84;
+}
+
+.key-error {
+  flex: 1 0 100%;
+  font-size: 10px;
+  color: #f85149;
 }
 
 #key-input {
