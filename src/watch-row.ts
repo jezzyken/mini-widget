@@ -61,6 +61,53 @@ export interface WatchRow {
 }
 
 /**
+ * What happened to the watch, as the row sees it.
+ */
+export type WatchEvent =
+  | { type: "watch_attempted"; sessionId: string }
+  | { type: "watch_succeeded" }
+  | { type: "watch_failed"; message: string }
+  | { type: "watch_removed" }
+  | { type: "latest_failed"; message: string }
+  | { type: "latest_empty" };
+
+/**
+ * The message of a failed watch attempt, without the session id the backend
+ * puts into its messages.
+ */
+export function watchFailureText(message: string): string {
+  if (message.includes("not a session id")) return "not a session id";
+  if (message.includes("session not found")) return "session not found";
+  return message;
+}
+
+/**
+ * The message the row shows after an event.
+ *
+ * The message of a failed attempt does not outlive its cause: it is gone as
+ * soon as the watch is taken, and as soon as the watch is removed. A failed
+ * attempt to find the latest session is not the same as a machine without
+ * sessions, and the row says which of the two it was.
+ */
+export function watchErrorAfter(event: WatchEvent): string | null {
+  switch (event.type) {
+    case "watch_attempted":
+      // An empty session id is refused before the backend is asked.
+      return event.sessionId.trim() ? null : "enter a session id first";
+    case "watch_succeeded":
+      return null;
+    case "watch_failed":
+      return watchFailureText(event.message);
+    case "watch_removed":
+      return null;
+    case "latest_failed":
+      return `could not look for the latest session: ${event.message}`;
+    case "latest_empty":
+      return "no session found";
+  }
+}
+
+/**
  * Works out what the watch row shows.
  *
  * The alarm wins over every other watch state: while it rings the row shows

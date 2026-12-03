@@ -2,7 +2,14 @@
 import { test } from 'node:test'
 // @ts-expect-error -- `node:assert/strict` has no type declarations: @types/node is not installed
 import assert from 'node:assert/strict'
-import { watchRow, type AlarmView, type WatchState, type WatchView } from './watch-row.ts'
+import {
+  watchErrorAfter,
+  watchFailureText,
+  watchRow,
+  type AlarmView,
+  type WatchState,
+  type WatchView,
+} from './watch-row.ts'
 
 /** A watch view in the given state. */
 function view(state: WatchState, title: string | null = null): WatchView {
@@ -96,4 +103,44 @@ test('an error does not hide a ringing alarm', () => {
 
   assert.equal(row.alarming, true)
   assert.equal(row.error, 'session not found')
+})
+
+test('an empty session id is refused before the backend is asked', () => {
+  assert.equal(
+    watchErrorAfter({ type: 'watch_attempted', sessionId: '   ' }),
+    'enter a session id first',
+  )
+})
+
+test('a watch attempt clears the message of an earlier failure', () => {
+  assert.equal(watchErrorAfter({ type: 'watch_attempted', sessionId: 'e7bf25f2' }), null)
+})
+
+test('a taken watch clears the message of its last failure', () => {
+  assert.equal(watchErrorAfter({ type: 'watch_succeeded' }), null)
+})
+
+test('a removed watch clears the message of its last failure', () => {
+  assert.equal(watchErrorAfter({ type: 'watch_removed' }), null)
+})
+
+test('a failed watch keeps the message of the failure', () => {
+  assert.equal(
+    watchErrorAfter({ type: 'watch_failed', message: 'session not found' }),
+    'session not found',
+  )
+})
+
+test('the message of a failed lookup is not the message of an empty machine', () => {
+  assert.equal(watchErrorAfter({ type: 'latest_empty' }), 'no session found')
+  assert.equal(
+    watchErrorAfter({ type: 'latest_failed', message: 'no such file' }),
+    'could not look for the latest session: no such file',
+  )
+})
+
+test('the session id is taken out of the message of the backend', () => {
+  assert.equal(watchFailureText('abc123 is not a session id'), 'not a session id')
+  assert.equal(watchFailureText('session not found: abc123'), 'session not found')
+  assert.equal(watchFailureText('something else'), 'something else')
 })

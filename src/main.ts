@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { formatDuration } from "./format";
 import { barClass, effectivePercent, type RowView } from "./quota";
-import { watchRow, type AlarmView, type WatchView } from "./watch-row";
+import { watchErrorAfter, watchRow, type AlarmView, type WatchView } from "./watch-row";
 
 type Indicator = "live" | "paused" | "stale" | "no_data";
 
@@ -137,17 +137,6 @@ function renderRows(state: WidgetState): void {
 }
 
 /**
- * The reason of a failed watch attempt, without the session id the backend
- * puts into its messages.
- */
-function watchErrorText(error: unknown): string {
-  const message = errorText(error);
-  if (message.includes("not a session id")) return "not a session id";
-  if (message.includes("session not found")) return "session not found";
-  return message;
-}
-
-/**
  * Renders the watch row.
  *
  * The rules live in `watch-row.ts`; this only puts what they decide on the
@@ -195,24 +184,24 @@ function renderWatchRow(): void {
  */
 function startWatch(): void {
   const sessionId = sessionInputEl.value.trim();
-  if (!sessionId) {
-    // The backend refuses an empty id as well; the card says why.
-    watchError = "enter a session id first";
-    renderWatchRow();
-    return;
-  }
 
-  watchError = null;
+  // The card says why an attempt cannot be made: an empty session id is
+  // refused here, before the backend is asked.
+  watchError = watchErrorAfter({ type: "watch_attempted", sessionId });
   renderWatchRow();
+  if (watchError) return;
 
   invoke<WidgetState>("watch_session", { sessionId })
     .then((state) => {
       // The watch was taken: the message of an earlier failure is gone.
-      watchError = null;
+      watchError = watchErrorAfter({ type: "watch_succeeded" });
       applyState(state);
     })
     .catch((error: unknown) => {
-      watchError = watchErrorText(error);
+      watchError = watchErrorAfter({
+        type: "watch_failed",
+        message: errorText(error),
+      });
       renderWatchRow();
     });
 }
@@ -318,7 +307,8 @@ latestBtnEl.addEventListener("click", () => {
   invoke<string | null>("latest_session_id")
     .then((sessionId) => {
       if (!sessionId) {
-        watchError = "no session found";
+        // A machine without sessions is not a failure of the lookup.
+        watchError = watchErrorAfter({ type: "latest_empty" });
         renderWatchRow();
         return;
       }
@@ -327,7 +317,10 @@ latestBtnEl.addEventListener("click", () => {
     })
     .catch((error: unknown) => {
       // A failed call is not the same as "there is no session yet".
-      watchError = `could not look for the latest session: ${errorText(error)}`;
+      watchError = watchErrorAfter({
+        type: "latest_failed",
+        message: errorText(error),
+      });
       renderWatchRow();
     });
 });
@@ -336,7 +329,7 @@ unwatchBtnEl.addEventListener("click", () => {
   invoke<WidgetState>("unwatch_session")
     .then((state) => {
       // The watch is gone, and so is the message of its last failure.
-      watchError = null;
+      watchError = watchErrorAfter({ type: "watch_removed" });
       applyState(state);
     })
     .catch(() => undefined);
