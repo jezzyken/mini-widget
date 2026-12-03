@@ -5,6 +5,8 @@
 //! `opener:default` capability is backed by a live plugin. The widget's own
 //! state, commands and background loops are added in later tasks.
 
+pub mod settings;
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
