@@ -53,6 +53,19 @@ pub const BACKOFF_LADDER: [Duration; 4] = [
     Duration::from_secs(1800),
 ];
 
+/// Takes the time that passed since the last successful poll off a row's
+/// countdown.
+///
+/// The API reports the time until a window resets as of the last successful
+/// poll, so the countdown is only true at that moment. Every emission
+/// carries a remaining time that is relative to the moment it was emitted.
+fn age_row(row: Option<RowView>, elapsed_ms: i64) -> Option<RowView> {
+    row.map(|mut row| {
+        row.resets_in_ms = row.resets_in_ms.saturating_sub(elapsed_ms);
+        row
+    })
+}
+
 /// Builds the row for a usage window, or `None` when the window does not
 /// apply to the plan and must be hidden.
 pub fn row_from_window(label: &str, window: &QuotaWindow) -> Option<RowView> {
@@ -301,6 +314,49 @@ impl AppState {
         }
     }
 
+    /// Whether the watch is still armed on the given session.
+    ///
+    /// A session that was un-watched while its transcript was being read
+    /// is no longer armed, even though the completions of that read were
+    /// already collected.
+    pub fn watch_is_armed(&self, session_id: Option<&str>) -> bool {
+        let watch = self.watch.lock().unwrap();
+        session_id.is_some()
+            && watch.state == WatchState::Watching
+            && watch.session_id.as_deref() == session_id
+    }
+
+    /// Fires the alarm for a turn that finished.
+    ///
+    /// The watch is re-checked while the alarm is locked, so that the alarm
+    /// is never fired for a session that the user un-watched in the
+    /// meantime: the completions of such a session are dropped instead.
+    ///
+    /// The alarm is locked first and the watch second. No other code takes
+    /// the watch first and the alarm second, so the two cannot deadlock.
+    pub fn fire_alarm(
+        &self,
+        session_id: Option<&str>,
+        title: Option<String>,
+        excerpt: String,
+        now: Instant,
+    ) -> bool {
+        let mut alarm = self.alarm.lock().unwrap();
+
+        if !self.watch_is_armed(session_id) {
+            return false;
+        }
+
+        let fired = alarm.fire(title, excerpt, now);
+        if fired {
+            // The chime that the watch loop plays is this episode's first
+            // chime, so the thirty second grid starts here rather than with
+            // the alarm loop's next tick.
+            alarm.mark_chimed(now);
+        }
+        fired
+    }
+
     /// Assembles the state the frontend renders.
     ///
     /// Every lock is taken on its own and released again before the next one
@@ -312,17 +368,29 @@ impl AppState {
             (monitor.controller.is_enabled(), monitor.last_ok)
         };
 
+        // The API reports the time until a window resets as of the last
+        // successful poll, and that snapshot is emitted again and again.
+        // The time that passed since that poll is taken off the countdowns
+        // here, so that the remaining time never jumps forward.
+        let elapsed_ms = last_ok
+            .map(|at| now.saturating_duration_since(at).as_millis() as i64)
+            .unwrap_or(0);
+
         let (has_quota, interval, weekly) = {
             let quota = self.quota.lock().unwrap();
-            (
-                quota.is_some(),
+            let interval = age_row(
                 quota
                     .as_ref()
                     .and_then(|q| row_from_window("5-hour", &q.interval)),
+                elapsed_ms,
+            );
+            let weekly = age_row(
                 quota
                     .as_ref()
                     .and_then(|q| row_from_window("weekly", &q.weekly)),
-            )
+                elapsed_ms,
+            );
+            (quota.is_some(), interval, weekly)
         };
         let indicator = compute_indicator(monitoring, has_quota, last_ok, now);
 
@@ -626,6 +694,85 @@ mod tests {
         assert_eq!(before, after);
         assert!(after.0);
         assert!(app.build_view(Instant::now()).monitoring);
+    }
+
+    #[test]
+    fn the_countdown_is_relative_to_the_moment_of_the_emission() {
+        let app = app_with(Settings::default(), Some("sk-test"));
+        *app.quota.lock().unwrap() = Some(quota_with_weekly_status(1));
+
+        let now = Instant::now();
+        // The quota was fetched a minute ago, so its countdown is a minute
+        // older than the one that is emitted now.
+        app.monitor.lock().unwrap().last_ok = Some(now - Duration::from_secs(60));
+
+        let view = app.build_view(now);
+
+        let interval = view.interval.expect("the interval row should exist");
+        let weekly = view.weekly.expect("the weekly row should exist");
+        assert_eq!(interval.resets_in_ms, 13_807_397 - 60_000);
+        assert_eq!(weekly.resets_in_ms, 13_807_397 - 60_000);
+    }
+
+    #[test]
+    fn a_fresh_quota_keeps_its_countdown() {
+        let app = app_with(Settings::default(), Some("sk-test"));
+        *app.quota.lock().unwrap() = Some(quota_with_weekly_status(1));
+
+        let now = Instant::now();
+        app.monitor.lock().unwrap().last_ok = Some(now);
+
+        let view = app.build_view(now);
+
+        let interval = view.interval.expect("the interval row should exist");
+        assert_eq!(interval.resets_in_ms, 13_807_397);
+    }
+
+    #[test]
+    fn a_completion_of_the_watched_session_rings_the_alarm() {
+        let app = app_with(Settings::default(), Some("sk-test"));
+        {
+            let mut watch = app.watch.lock().unwrap();
+            watch.session_id = Some("e7bf25f2".to_string());
+            watch.state = WatchState::Watching;
+        }
+
+        let fired = app.fire_alarm(
+            Some("e7bf25f2"),
+            Some("Fix the build".to_string()),
+            "it compiles now".to_string(),
+            Instant::now(),
+        );
+
+        assert!(fired);
+        assert!(app.alarm.lock().unwrap().is_ringing());
+    }
+
+    #[test]
+    fn a_completion_of_a_session_that_was_unwatched_does_not_ring_the_alarm() {
+        let app = app_with(Settings::default(), Some("sk-test"));
+        {
+            let mut watch = app.watch.lock().unwrap();
+            watch.session_id = Some("e7bf25f2".to_string());
+            watch.state = WatchState::Watching;
+        }
+
+        // The user stops watching while the completions are collected.
+        {
+            let mut watch = app.watch.lock().unwrap();
+            watch.session_id = None;
+            watch.state = WatchState::NotWatched;
+        }
+
+        let fired = app.fire_alarm(
+            Some("e7bf25f2"),
+            Some("Fix the build".to_string()),
+            "it compiles now".to_string(),
+            Instant::now(),
+        );
+
+        assert!(!fired);
+        assert!(!app.alarm.lock().unwrap().is_ringing());
     }
 
     #[test]

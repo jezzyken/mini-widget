@@ -17,12 +17,50 @@ pub mod session;
 pub mod settings;
 pub mod state;
 
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, Wry};
+use tauri_plugin_autostart::ManagerExt as AutostartExt;
+use tauri_plugin_opener::OpenerExt;
 
 use crate::settings::Settings;
 use crate::state::{AppState, WatchState, WidgetState};
+
+/// The id of the item that shows and hides the widget.
+const TRAY_TOGGLE: &str = "toggle";
+/// The id of the item that fetches the quota once.
+const TRAY_REFRESH: &str = "refresh";
+/// The id of the item that turns the polling on and off.
+const TRAY_MONITORING: &str = "monitoring";
+/// The id of the item that shows the watched session.
+const TRAY_WATCHED: &str = "watched";
+/// The id of the item that acknowledges the alarm.
+const TRAY_STOP_ALARM: &str = "stop-alarm";
+/// The id of the item that opens the MiniMax console.
+const TRAY_CONSOLE: &str = "console";
+/// The id of the item that starts the widget with Windows.
+const TRAY_AUTOSTART: &str = "autostart";
+/// The id of the item that quits the widget.
+const TRAY_QUIT: &str = "quit";
+
+/// The MiniMax console page the tray opens.
+const CONSOLE_URL: &str = "https://platform.minimax.io/console/usage";
+
+/// The live handles of the tray menu.
+///
+/// Only the items whose label or whose check state changes are kept: the
+/// others live in the menu itself.
+#[derive(Clone)]
+struct TrayUi {
+    toggle: MenuItem<Wry>,
+    monitoring: CheckMenuItem<Wry>,
+    watched: MenuItem<Wry>,
+    stop_alarm: MenuItem<Wry>,
+    autostart: CheckMenuItem<Wry>,
+}
 
 /// Emits the widget state to the frontend.
 fn emit_view(app: &AppHandle, view: &WidgetState) {
@@ -34,11 +72,253 @@ fn emit_view(app: &AppHandle, view: &WidgetState) {
 /// Builds the current view and pushes it to the frontend.
 ///
 /// Every command ends with this, so that the frontend always learns about a
-/// change without having to ask for it.
+/// change without having to ask for it. The tray menu is refreshed with it,
+/// so that the menu and the card never disagree.
 fn publish(app: &AppHandle) -> WidgetState {
     let view = app.state::<AppState>().build_view(Instant::now());
     emit_view(app, &view);
+    refresh_tray(app, &view);
     view
+}
+
+/// The tray items, taken out of their lock.
+///
+/// The items are cloned so that they can be read and changed without
+/// holding the lock: changing a label waits for the main thread, and
+/// holding the lock across that wait could deadlock against a command that
+/// runs on the main thread.
+fn tray_items(app: &AppHandle) -> Option<TrayUi> {
+    let tray = app.try_state::<Mutex<Option<TrayUi>>>()?;
+    let guard = tray.lock().ok()?;
+    guard.clone()
+}
+
+/// The label of the item that shows the watched session.
+fn watched_label(view: &WidgetState) -> String {
+    match (&view.watch.short_id, &view.watch.title) {
+        (Some(short_id), Some(title)) => format!("Watched session: {short_id} — \"{title}\""),
+        (Some(short_id), None) => format!("Watched session: {short_id}"),
+        _ => "Watched session: none".to_string(),
+    }
+}
+
+/// Refreshes the tray menu so that it matches the widget's state.
+fn refresh_tray(app: &AppHandle, view: &WidgetState) {
+    let Some(ui) = tray_items(app) else {
+        return;
+    };
+
+    let visible = app
+        .get_webview_window("main")
+        .and_then(|window| window.is_visible().ok())
+        .unwrap_or(false);
+
+    let _ = ui.toggle.set_text(if visible { "Hide widget" } else { "Show widget" });
+    let _ = ui.monitoring.set_checked(view.monitoring);
+    let _ = ui.watched.set_text(watched_label(view));
+    let _ = ui.watched.set_enabled(view.watch.short_id.is_some());
+    let _ = ui.stop_alarm.set_enabled(view.alarm.is_some());
+
+    // The autostart state lives in the registry, so it is read from the
+    // plugin rather than from the widget's state.
+    match app.autolaunch().is_enabled() {
+        Ok(enabled) => {
+            let _ = ui.autostart.set_checked(enabled);
+        }
+        Err(error) => eprintln!("widget: could not read the autostart state: {error}"),
+    }
+}
+
+/// Builds the tray icon and its menu.
+///
+/// The items are returned so that they can be managed and refreshed later.
+fn build_tray(app: &mut tauri::App) -> tauri::Result<TrayUi> {
+    let monitoring_on = {
+        let state = app.state::<AppState>();
+        let monitor = state.monitor.lock().unwrap();
+        monitor.controller.is_enabled()
+    };
+    let autostart_on = app.autolaunch().is_enabled().unwrap_or(false);
+
+    let toggle = MenuItem::with_id(&*app, TRAY_TOGGLE, "Show widget", true, None::<&str>)?;
+    let refresh = MenuItem::with_id(&*app, TRAY_REFRESH, "Refresh now", true, None::<&str>)?;
+    let monitoring = CheckMenuItem::with_id(
+        &*app,
+        TRAY_MONITORING,
+        "Monitoring",
+        true,
+        monitoring_on,
+        None::<&str>,
+    )?;
+    let watched = MenuItem::with_id(&*app, TRAY_WATCHED, "Watched session: none", false, None::<&str>)?;
+    let stop_alarm = MenuItem::with_id(&*app, TRAY_STOP_ALARM, "Stop alarm", false, None::<&str>)?;
+    let console = MenuItem::with_id(&*app, TRAY_CONSOLE, "Open MiniMax console", true, None::<&str>)?;
+    let autostart = CheckMenuItem::with_id(
+        &*app,
+        TRAY_AUTOSTART,
+        "Start with Windows",
+        true,
+        autostart_on,
+        None::<&str>,
+    )?;
+    let quit = MenuItem::with_id(&*app, TRAY_QUIT, "Quit", true, None::<&str>)?;
+
+    let menu = Menu::with_items(
+        &*app,
+        &[
+            &toggle,
+            &refresh,
+            &monitoring,
+            &watched,
+            &stop_alarm,
+            &console,
+            &autostart,
+            &quit,
+        ],
+    )?;
+
+    let mut builder = TrayIconBuilder::with_id("main")
+        .menu(&menu)
+        .tooltip("MiniMax usage")
+        .show_menu_on_left_click(false)
+        .on_menu_event(handle_menu_event)
+        .on_tray_icon_event(handle_tray_icon_event);
+
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+
+    // The icon is kept alive by the app's resource table, so the handle
+    // that is built here does not have to be stored.
+    builder.build(&*app)?;
+
+    Ok(TrayUi {
+        toggle,
+        monitoring,
+        watched,
+        stop_alarm,
+        autostart,
+    })
+}
+
+/// Acknowledges a ringing alarm.
+fn acknowledge_alarm(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    state.alarm.lock().unwrap().acknowledge();
+}
+
+/// Shows the widget and acknowledges a ringing alarm.
+///
+/// The card is where the alarm is shown, so showing it is an
+/// acknowledgement of the alarm.
+fn show_widget(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+
+    acknowledge_alarm(app);
+}
+
+/// Shows or hides the widget.
+fn toggle_window(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+
+    if window.is_visible().unwrap_or(false) {
+        let _ = window.hide();
+    } else {
+        show_widget(app);
+    }
+
+    publish(app);
+}
+
+/// Turns the polling on or off and remembers the choice.
+fn apply_monitoring(app: &AppHandle, enabled: bool) {
+    {
+        let state = app.state::<AppState>();
+        let mut monitor = state.monitor.lock().unwrap();
+        monitor.controller.set_enabled(enabled);
+    }
+
+    {
+        let state = app.state::<AppState>();
+        let mut settings = state.settings.lock().unwrap();
+        settings.monitoring_enabled = enabled;
+        if let Err(error) = settings.save() {
+            eprintln!("widget: could not save the settings: {error}");
+        }
+    }
+}
+
+/// Handles a click on a tray menu item.
+fn handle_menu_event(app: &AppHandle, event: MenuEvent) {
+    match event.id().as_ref() {
+        TRAY_TOGGLE => toggle_window(app),
+        TRAY_REFRESH => {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(error) = refresh_quota(app).await {
+                    eprintln!("widget: the manual refresh failed: {error}");
+                }
+            });
+        }
+        TRAY_MONITORING => {
+            // The menu item carries the state the user just chose.
+            let enabled = tray_items(app)
+                .and_then(|ui| ui.monitoring.is_checked().ok())
+                .unwrap_or(false);
+            apply_monitoring(app, enabled);
+            publish(app);
+        }
+        TRAY_WATCHED => {
+            show_widget(app);
+            publish(app);
+        }
+        TRAY_STOP_ALARM => {
+            acknowledge_alarm(app);
+            publish(app);
+        }
+        TRAY_CONSOLE => {
+            if let Err(error) = app.opener().open_url(CONSOLE_URL, None::<&str>) {
+                eprintln!("widget: could not open the MiniMax console: {error}");
+            }
+        }
+        TRAY_AUTOSTART => {
+            let wanted = tray_items(app)
+                .and_then(|ui| ui.autostart.is_checked().ok())
+                .unwrap_or(false);
+            let result = if wanted {
+                app.autolaunch().enable()
+            } else {
+                app.autolaunch().disable()
+            };
+            if let Err(error) = result {
+                eprintln!("widget: could not change the autostart state: {error}");
+            }
+            // The check state is put back where the plugin says it belongs.
+            publish(app);
+        }
+        TRAY_QUIT => app.exit(0),
+        _ => {}
+    }
+}
+
+/// Shows or hides the widget when the tray icon is clicked.
+fn handle_tray_icon_event(tray: &TrayIcon<Wry>, event: TrayIconEvent) {
+    if let TrayIconEvent::Click {
+        button,
+        button_state,
+        ..
+    } = event
+        && button == MouseButton::Left
+        && button_state == MouseButtonState::Up
+    {
+        toggle_window(tray.app_handle());
+    }
 }
 
 /// Starts watching a session.
@@ -122,7 +402,7 @@ fn spawn_poll_loop(app: AppHandle) {
             let key = state.key.lock().unwrap().clone();
             let Some(key) = key else {
                 // No key: tell the frontend, but do not count a failure.
-                emit_view(&app, &state.build_view(now));
+                publish(&app);
                 continue;
             };
 
@@ -136,7 +416,7 @@ fn spawn_poll_loop(app: AppHandle) {
                         monitor.controller.record_success();
                     }
                     backoff_until = None;
-                    emit_view(&app, &state.build_view(now));
+                    publish(&app);
                 }
                 Err(error) => {
                     let delay = {
@@ -148,7 +428,7 @@ fn spawn_poll_loop(app: AppHandle) {
                         monitor.controller.record_failure()
                     };
                     backoff_until = Some(now + delay);
-                    emit_view(&app, &state.build_view(now));
+                    publish(&app);
                 }
             }
         }
@@ -171,8 +451,10 @@ fn spawn_watch_loop(app: AppHandle) {
             // fired after it is released, so the alarm lock is never taken
             // while the watch lock is.
             let mut completions: Vec<(Option<String>, String)> = Vec::new();
-
-            {
+            // The session the completions belong to. It is read while the
+            // watch lock is held, so the alarm can be told which session it
+            // is firing for.
+            let watched_session: Option<String> = {
                 // The runtime stays inside the mutex for the whole tick and
                 // is mutated in place. A `watch_session` that arrives while
                 // the transcript is being read waits for the lock and then
@@ -208,23 +490,24 @@ fn spawn_watch_loop(app: AppHandle) {
                         }
                     }
                 }
-            }
+
+                // The session the completions were collected for.
+                watch.session_id.clone()
+            };
 
             // The watch lock is released here: the alarm is fired without it.
             let mut new_episode: Option<String> = None;
 
             for (title, excerpt) in completions {
-                let fired = {
-                    let mut alarm = state.alarm.lock().unwrap();
-                    let fired = alarm.fire(title, excerpt.clone(), now);
-                    if fired {
-                        // The chime played below is this episode's first
-                        // chime, so the thirty second grid starts here
-                        // rather than with the alarm loop's next tick.
-                        alarm.mark_chimed(now);
-                    }
-                    fired
-                };
+                // The watch is checked again under the alarm lock: a session
+                // that the user un-watched while the completions were
+                // collected is not fired for.
+                let fired = state.fire_alarm(
+                    watched_session.as_deref(),
+                    title,
+                    excerpt.clone(),
+                    now,
+                );
                 if fired {
                     new_episode = Some(excerpt);
                 }
@@ -240,7 +523,7 @@ fn spawn_watch_loop(app: AppHandle) {
             }
 
             if changed {
-                emit_view(&app, &state.build_view(now));
+                publish(&app);
             }
         }
     });
@@ -317,20 +600,7 @@ fn save_key(app: AppHandle, key: String) -> Result<WidgetState, String> {
 /// Turns the polling on or off.
 #[tauri::command]
 fn set_monitoring(app: AppHandle, enabled: bool) -> WidgetState {
-    {
-        let state = app.state::<AppState>();
-        let mut monitor = state.monitor.lock().unwrap();
-        monitor.controller.set_enabled(enabled);
-    }
-
-    {
-        let state = app.state::<AppState>();
-        let mut settings = state.settings.lock().unwrap();
-        settings.monitoring_enabled = enabled;
-        if let Err(error) = settings.save() {
-            eprintln!("widget: could not save the settings: {error}");
-        }
-    }
+    apply_monitoring(&app, enabled);
 
     publish(&app)
 }
@@ -362,10 +632,7 @@ fn unwatch_session(app: AppHandle) -> WidgetState {
         watch.state = WatchState::NotWatched;
     }
 
-    {
-        let state = app.state::<AppState>();
-        state.alarm.lock().unwrap().acknowledge();
-    }
+    acknowledge_alarm(&app);
 
     {
         let state = app.state::<AppState>();
@@ -382,10 +649,7 @@ fn unwatch_session(app: AppHandle) -> WidgetState {
 /// Acknowledges the alarm.
 #[tauri::command]
 fn ack_alarm(app: AppHandle) -> WidgetState {
-    {
-        let state = app.state::<AppState>();
-        state.alarm.lock().unwrap().acknowledge();
-    }
+    acknowledge_alarm(&app);
 
     publish(&app)
 }
@@ -405,6 +669,15 @@ fn latest_session_id(_app: AppHandle) -> Option<String> {
 /// paused does not turn the polling on.
 #[tauri::command]
 async fn refresh_now(app: AppHandle) -> Result<(), String> {
+    refresh_quota(app).await
+}
+
+/// Fetches the quota once and publishes the result.
+///
+/// A failed refresh is published as well: the card has to show that the
+/// value on screen is no longer live, instead of keeping the old one until
+/// the next poll.
+async fn refresh_quota(app: AppHandle) -> Result<(), String> {
     let state = app.state::<AppState>();
 
     let key = state
@@ -424,6 +697,7 @@ async fn refresh_now(app: AppHandle) -> Result<(), String> {
                 monitor.last_error = Some(error.clone());
                 monitor.last_ok = None;
             }
+            publish(&app);
             return Err(error);
         }
     };
@@ -439,7 +713,7 @@ async fn refresh_now(app: AppHandle) -> Result<(), String> {
         monitor.controller.record_success();
     }
 
-    emit_view(&app, &state.build_view(now));
+    publish(&app);
     Ok(())
 }
 
@@ -485,13 +759,17 @@ pub fn run() {
                 }
             }
 
+            // The tray icon lives in its own managed state, so that the
+            // widget's state stays as it was.
+            let tray = build_tray(app)?;
+            app.manage(Mutex::new(Some(tray)));
+
             let handle = app.handle().clone();
             spawn_poll_loop(handle.clone());
             spawn_watch_loop(handle.clone());
             spawn_alarm_loop(handle);
 
-            let view = app.state::<AppState>().build_view(Instant::now());
-            emit_view(app.handle(), &view);
+            publish(app.handle());
 
             Ok(())
         })
