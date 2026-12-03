@@ -8,9 +8,8 @@
 //! *text* block hold the agent's final answer. A `end_turn` entry with only
 //! a thinking block is an intermediate step, not a finish.
 //!
-//! A background agent finishes in the same transcript, but not in the same
-//! shape: the notification of a finished agent is queued as a
-//! `queue-operation` entry that carries a `<task-notification>` element.
+//! A background agent that finishes writes into the same transcript, but it
+//! is not the session's own turn, and it must never ring the alarm.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -105,103 +104,6 @@ pub fn completion_from_line(line: &str) -> Option<Completion> {
     Some(Completion {
         excerpt: excerpt_of(text),
     })
-}
-
-/// A background agent that has stopped.
-#[derive(Debug, Clone, PartialEq)]
-pub struct AgentCompletion {
-    /// The id of the background task the notification belongs to.
-    pub task_id: String,
-    /// The status of the task: `completed`, `stopped` and so on.
-    pub status: String,
-    /// The summary of the notification, as Claude Code wrote it.
-    pub summary: String,
-}
-
-/// The prefixes of the summaries that announce a background agent.
-///
-/// Claude Code writes `Agent "…" finished` for an agent that has finished,
-/// and `Background agent "…" didn't finish …` for one that was stopped
-/// before the session ended. A background shell command reads
-/// `Background command "…" completed`, and it is not an agent at all.
-const AGENT_SUMMARY_PREFIXES: [&str; 2] = ["Agent \"", "Background agent \""];
-
-/// Decides whether a transcript line announces that a background agent has
-/// stopped.
-///
-/// The notification of a finished background agent is queued in the parent
-/// transcript as a `queue-operation` entry whose content holds a
-/// `<task-notification>` element. The same notification is queued twice —
-/// once with `operation: "enqueue"` and once with `operation: "remove"` —
-/// so only the enqueue counts and no de-duplication is needed.
-///
-/// Only the notifications of *agents* count. The notification of a background
-/// shell command reads `Background command "…" completed`, and it is not an
-/// agent turn.
-pub fn agent_notification_from_line(line: &str) -> Option<AgentCompletion> {
-    let value: serde_json::Value = serde_json::from_str(line).ok()?;
-
-    if value.get("type").and_then(serde_json::Value::as_str) != Some("queue-operation") {
-        return None;
-    }
-
-    if value.get("operation").and_then(serde_json::Value::as_str) != Some("enqueue") {
-        return None;
-    }
-
-    let content = value.get("content")?;
-
-    // The content is a string today. If that ever changes, the value is
-    // searched as text, so that a new shape degrades into "no trigger"
-    // instead of a panic.
-    let text = match content {
-        serde_json::Value::String(text) => text.clone(),
-        other => other.to_string(),
-    };
-
-    if !text.contains("<task-notification>") {
-        return None;
-    }
-
-    let task_id = tag_value(&text, "task-id")?;
-    let status = tag_value(&text, "status")?;
-    let summary = tag_value(&text, "summary")?;
-
-    if !AGENT_SUMMARY_PREFIXES
-        .iter()
-        .any(|prefix| summary.starts_with(prefix))
-    {
-        return None;
-    }
-
-    Some(AgentCompletion {
-        task_id,
-        status,
-        summary,
-    })
-}
-
-/// The description of a background agent, taken from its summary.
-///
-/// The summary quotes the description of the agent: `Agent "Implement Task
-/// 5: state" finished`. The text between the first pair of quotes is the
-/// description.
-pub fn agent_description(summary: &str) -> Option<&str> {
-    let start = summary.find('"')? + 1;
-    let end = summary[start..].find('"')? + start;
-
-    Some(&summary[start..end])
-}
-
-/// The value of a `<tag>value</tag>` element, without the tags.
-fn tag_value(text: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-
-    let start = text.find(&open)? + open.len();
-    let end = text[start..].find(&close)? + start;
-
-    Some(text[start..end].trim().to_string())
 }
 
 /// Reads the title Claude Code attaches to a session.
@@ -773,98 +675,48 @@ mod tests {
         assert!(completion_from_line("not json").is_none());
     }
 
-    /// A real notification from a transcript: a background agent that has
-    /// finished. Taken verbatim from the corpus.
-    const AGENT_NOTIFICATION: &str = r#"{"type":"queue-operation","operation":"enqueue","timestamp":"2026-12-02T01:06:10.636Z","sessionId":"e7bf25f2-dc2b-494a-b1ce-329474f6c67a","content":"<task-notification>\n<task-id>af838bf38badac474</task-id>\n<tool-use-id>call_1b9a906b40b8448d862c15dd</tool-use-id>\n<output-file>C:\\Users\\jezre\\AppData\\Local\\Temp\\claude\\4c01b49bd0250c20\\e7bf25f2-dc2b-494a-b1ce-329474f6c67a\\tasks\\af838bf38badac474.output</output-file>\n<status>completed</status>\n<summary>Agent \"Builder check on design doc\" finished</summary>\n<note>A task-notification fires each time this agent stops with no live background children of its own. The user can send it another message and resume it, so the same task-id may notify more than once.</note>\n<result>This agent's report was delivered to you as a message from \"af838bf38badac474\" (its SubagentHandback call). Read it there; it is not repeated here.\n</result>\n<usage><subagent_tokens>47998</subagent_tokens><tool_uses>11</tool_uses><duration_ms>261796</duration_ms></usage>\n</task-notification>"}"#;
-
-    /// A real notification of a background shell command, which is not an
-    /// agent. Taken verbatim from the corpus.
-    const COMMAND_NOTIFICATION: &str = r#"{"type":"queue-operation","operation":"enqueue","timestamp":"2026-12-02T01:03:57.324Z","sessionId":"e7bf25f2-dc2b-494a-b1ce-329474f6c67a","content":"<task-notification>\n<task-id>bkjtf0p8o</task-id>\n<tool-use-id>call_05fb267a134e451f877e27e6</tool-use-id>\n<output-file>C:\\Users\\jezre\\AppData\\Local\\Temp\\claude\\4c01b49bd0250c20\\e7bf25f2-dc2b-494a-b1ce-329474f6c67a\\tasks\\bkjtf0p8o.output</output-file>\n<status>completed</status>\n<summary>Background command \"Run Rust + MSVC toolchain install\" completed (exit code 0)</summary>\n</task-notification>"}"#;
-
-    /// A real queue operation that carries a hand-back message rather than a
-    /// notification. Shortened: the corpus line carries the whole report of
-    /// the agent.
-    const HAND_BACK: &str = r#"{"type":"queue-operation","operation":"enqueue","timestamp":"2026-12-02T01:06:10.516Z","sessionId":"e7bf25f2-dc2b-494a-b1ce-329474f6c67a","content":"<agent-message from=\"af838bf38badac474\">\n[Subagent hand-back] The text below is the final report of a subagent.\n</agent-message>"}"#;
+    /// A queue operation that announces a finished background agent.
+    ///
+    /// The shape is taken from the corpus, but the body is shortened: the
+    /// point of the fixture is the envelope, not the report the agent
+    /// carried.
+    const TASK_NOTIFICATION: &str = r#"{"type":"queue-operation","operation":"enqueue","sessionId":"e7bf25f2-dc2b-494a-b1ce-329474f6c67a","content":"<task-notification>\n<task-id>af838bf38badac474</task-id>\n<status>completed</status>\n<summary>Agent \"Builder check on design doc\" finished</summary>\n</task-notification>"}"#;
 
     #[test]
-    fn an_agent_notification_is_a_completion() {
-        let completion = agent_notification_from_line(AGENT_NOTIFICATION)
-            .expect("the notification of a finished agent should complete");
+    fn only_the_end_of_the_session_turn_completes() {
+        // The alarm rings for the session's own turn ending, and for
+        // nothing else. The notification of a background agent that has
+        // finished lives in the same transcript, and it must not complete
+        // anything.
+        assert!(completion_from_line(TASK_NOTIFICATION).is_none());
 
-        assert_eq!(completion.task_id, "af838bf38badac474");
-        assert_eq!(completion.status, "completed");
-        assert_eq!(completion.summary, "Agent \"Builder check on design doc\" finished");
-    }
+        // The one trigger that stays: an assistant turn that ends with a
+        // text block.
+        let completion = completion_from_line(&end_turn_with_text("The work is done."))
+            .expect("end_turn with text should complete");
+        assert_eq!(completion.excerpt, "The work is done.");
 
-    #[test]
-    fn the_removed_notification_is_not_a_completion() {
-        // The same notification is queued twice: once as an enqueue and once
-        // as a removal. Only the enqueue counts.
-        let line = AGENT_NOTIFICATION.replace("\"operation\":\"enqueue\"", "\"operation\":\"remove\"");
+        // The parser of the agent notification must not come back. The
+        // needles are assembled from pieces, so that this test does not
+        // mention the names it looks for.
+        let parser = ["agent", "_notification_from_line"].concat();
+        let kind = ["Agent", "Completion"].concat();
 
-        assert!(agent_notification_from_line(&line).is_none());
-    }
+        let session_source = include_str!("session.rs");
+        let lib_source = include_str!("lib.rs");
 
-    #[test]
-    fn a_queue_operation_without_a_notification_is_not_a_completion() {
-        assert!(agent_notification_from_line(HAND_BACK).is_none());
-    }
-
-    #[test]
-    fn a_background_command_is_not_a_completion() {
-        assert!(agent_notification_from_line(COMMAND_NOTIFICATION).is_none());
-    }
-
-    #[test]
-    fn a_stopped_agent_is_a_completion() {
-        let line = AGENT_NOTIFICATION.replace(
-            "Agent \\\"Builder check on design doc\\\" finished",
-            "Background agent \\\"Review Task 1 (spec + quality)\\\" didn't finish before the previous session ended",
-        )
-        .replace("<status>completed</status>", "<status>stopped</status>");
-
-        let completion = agent_notification_from_line(&line)
-            .expect("the notification of a stopped agent should complete");
-
-        assert_eq!(completion.status, "stopped");
-        assert_eq!(
-            completion.summary,
-            "Background agent \"Review Task 1 (spec + quality)\" didn't finish before the previous session ended"
+        assert!(
+            !session_source.contains(&parser),
+            "the session module still parses agent notifications"
         );
-    }
-
-    #[test]
-    fn a_malformed_line_is_not_an_agent_completion() {
-        assert!(agent_notification_from_line("not json").is_none());
-    }
-
-    #[test]
-    fn an_assistant_line_is_not_an_agent_notification() {
-        let line = end_turn_with_text("Done.");
-
-        assert!(agent_notification_from_line(&line).is_none());
-    }
-
-    #[test]
-    fn a_content_that_is_not_a_string_is_not_an_agent_notification() {
-        // A shape that Claude Code has not written yet: the parser searches
-        // the value as text instead of panicking, and finds no notification.
-        let line = r#"{"type":"queue-operation","operation":"enqueue","content":{"text":"<task-notification>"}}"#;
-
-        assert!(agent_notification_from_line(line).is_none());
-    }
-
-    #[test]
-    fn the_description_is_the_quoted_text() {
-        assert_eq!(
-            agent_description("Agent \"Builder check on design doc\" finished"),
-            Some("Builder check on design doc")
+        assert!(
+            !session_source.contains(&kind),
+            "the session module still knows the agent completion kind"
         );
-        assert_eq!(
-            agent_description("Background agent \"Review Task 1 (spec + quality)\" didn't finish"),
-            Some("Review Task 1 (spec + quality)")
+        assert!(
+            !lib_source.contains(&parser),
+            "the watch loop still listens for agent notifications"
         );
-        assert_eq!(agent_description("no quotes here"), None);
     }
 
     #[test]

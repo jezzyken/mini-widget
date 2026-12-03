@@ -467,24 +467,6 @@ fn spawn_watch_loop(app: AppHandle) {
                                     completions.push((watch.title.clone(), completion.excerpt));
                                     changed = true;
                                 }
-
-                                // A background agent that has finished is
-                                // queued in the same transcript, and it is
-                                // finished work just as a turn of the
-                                // session itself is.
-                                if let Some(agent) = session::agent_notification_from_line(line) {
-                                    // The agent's description is what the
-                                    // card shows as the name of the session
-                                    // that is ringing.
-                                    let title = session::agent_description(&agent.summary)
-                                        .map(str::to_owned);
-                                    let excerpt = session::excerpt_of(&format!(
-                                        "{} ({})",
-                                        agent.summary, agent.status
-                                    ));
-                                    completions.push((title, excerpt));
-                                    changed = true;
-                                }
                             }
                         }
                     }
