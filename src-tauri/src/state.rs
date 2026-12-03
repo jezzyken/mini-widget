@@ -1,10 +1,16 @@
-//! The poll controller and the status indicator shown in the card's header.
+//! The poll controller, the status indicator shown in the card's header, and
+//! the view types the frontend renders.
 
+use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::quota::QuotaWindow;
+use crate::alarm::AlarmEpisode;
+use crate::quota::{Quota, QuotaWindow};
+use crate::session::{self, Tailer};
+use crate::settings::Settings;
 
 /// The status indicator in the card header.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -164,6 +170,213 @@ pub struct MonitorState {
     pub last_error: Option<String>,
 }
 
+/// What the widget is watching.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchState {
+    /// No session is being watched.
+    NotWatched,
+    /// A session is being watched.
+    Watching,
+    /// The watched session finished a turn and the alarm is ringing.
+    Alarm,
+    /// The watched session ended.
+    Ended,
+    /// The watched session could not be found.
+    NotFound,
+}
+
+/// The watched session, as the card shows it.
+#[derive(Debug, Clone, Serialize)]
+pub struct WatchView {
+    /// What the widget is watching.
+    pub state: WatchState,
+    /// The first eight characters of the session id.
+    pub short_id: Option<String>,
+    /// The title of the watched session.
+    pub title: Option<String>,
+    /// How many turns have finished in the current alarm episode.
+    pub turns: u32,
+}
+
+/// The ringing alarm, as the card shows it.
+#[derive(Debug, Clone, Serialize)]
+pub struct AlarmView {
+    /// How many turns have finished in this episode.
+    pub turns: u32,
+    /// The title of the session that is ringing.
+    pub title: Option<String>,
+    /// The excerpt of the last turn that finished.
+    pub excerpt: String,
+}
+
+/// The whole state of the widget, in one payload.
+#[derive(Debug, Clone, Serialize)]
+pub struct WidgetState {
+    /// The status indicator in the card header.
+    pub indicator: Indicator,
+    /// The five-hour usage window.
+    pub interval: Option<RowView>,
+    /// The weekly usage window.
+    pub weekly: Option<RowView>,
+    /// The watched session.
+    pub watch: WatchView,
+    /// The ringing alarm, if there is one.
+    pub alarm: Option<AlarmView>,
+    /// Whether an API key is available.
+    pub has_key: bool,
+    /// Whether the widget is polling for usage.
+    pub monitoring: bool,
+}
+
+/// The live state of the watched session.
+pub struct WatchRuntime {
+    /// What the widget is watching.
+    pub state: WatchState,
+    /// The id of the watched session.
+    pub session_id: Option<String>,
+    /// The transcript of the watched session.
+    pub path: Option<PathBuf>,
+    /// The tailer that follows the transcript.
+    pub tailer: Option<Tailer>,
+    /// The title of the watched session.
+    pub title: Option<String>,
+}
+
+impl WatchRuntime {
+    /// A runtime that watches nothing.
+    pub fn new() -> Self {
+        Self {
+            state: WatchState::NotWatched,
+            session_id: None,
+            path: None,
+            tailer: None,
+            title: None,
+        }
+    }
+}
+
+impl Default for WatchRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Everything the app keeps in memory.
+pub struct AppState {
+    /// The API key, if one was found.
+    pub key: Mutex<Option<String>>,
+    /// The persisted settings.
+    pub settings: Mutex<Settings>,
+    /// The last fetched quota.
+    pub quota: Mutex<Option<Quota>>,
+    /// The polling state.
+    pub monitor: Mutex<MonitorState>,
+    /// The watched session.
+    pub watch: Mutex<WatchRuntime>,
+    /// The alarm episode.
+    pub alarm: Mutex<AlarmEpisode>,
+}
+
+impl AppState {
+    /// Builds the app state from the settings and the resolved key.
+    ///
+    /// The key is passed in rather than resolved here so that tests never
+    /// read the user's real Claude settings.
+    pub fn new(settings: Settings, key: Option<String>) -> AppState {
+        let mut controller = PollController::new();
+        controller.set_enabled(settings.monitoring_enabled);
+
+        AppState {
+            key: Mutex::new(key),
+            settings: Mutex::new(settings),
+            quota: Mutex::new(None),
+            monitor: Mutex::new(MonitorState {
+                controller,
+                last_ok: None,
+                last_error: None,
+            }),
+            watch: Mutex::new(WatchRuntime::new()),
+            alarm: Mutex::new(AlarmEpisode::new()),
+        }
+    }
+
+    /// Assembles the state the frontend renders.
+    ///
+    /// Every lock is taken on its own and released again before the next one
+    /// is taken, so that the commands never have to reason about the order
+    /// the locks are held in.
+    pub fn build_view(&self, now: Instant) -> WidgetState {
+        let (monitoring, last_ok) = {
+            let monitor = self.monitor.lock().unwrap();
+            (monitor.controller.is_enabled(), monitor.last_ok)
+        };
+
+        let (has_quota, interval, weekly) = {
+            let quota = self.quota.lock().unwrap();
+            (
+                quota.is_some(),
+                quota
+                    .as_ref()
+                    .and_then(|q| row_from_window("5-hour", &q.interval)),
+                quota
+                    .as_ref()
+                    .and_then(|q| row_from_window("weekly", &q.weekly)),
+            )
+        };
+        let indicator = compute_indicator(monitoring, has_quota, last_ok, now);
+
+        let (watch_state, short_id, title) = {
+            let watch = self.watch.lock().unwrap();
+            (
+                watch.state,
+                watch.session_id.as_deref().map(session::short_id),
+                watch.title.clone(),
+            )
+        };
+
+        let (ringing, turns, alarm_title, alarm_excerpt) = {
+            let alarm = self.alarm.lock().unwrap();
+            (
+                alarm.is_ringing(),
+                alarm.turns(),
+                alarm.title().map(str::to_owned),
+                alarm.excerpt().to_owned(),
+            )
+        };
+
+        let has_key = self.key.lock().unwrap().is_some();
+
+        WidgetState {
+            indicator,
+            interval,
+            weekly,
+            watch: WatchView {
+                // A ringing alarm outranks every other watch state.
+                state: if ringing {
+                    WatchState::Alarm
+                } else {
+                    watch_state
+                },
+                short_id,
+                title,
+                turns,
+            },
+            alarm: if ringing {
+                Some(AlarmView {
+                    turns,
+                    title: alarm_title,
+                    excerpt: alarm_excerpt,
+                })
+            } else {
+                None
+            },
+            has_key,
+            monitoring,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,5 +515,131 @@ mod tests {
 
         assert_eq!(row.remaining_percent, 97);
         assert!(!row.exhausted);
+    }
+
+    /// A quota whose weekly window has the given status.
+    fn quota_with_weekly_status(status: i32) -> Quota {
+        Quota {
+            model_name: "MiniMax-M2.1".to_string(),
+            interval: window_with_status(1),
+            weekly: window_with_status(status),
+        }
+    }
+
+    /// An app state that never touches the user's real settings.
+    fn app_with(settings: Settings, key: Option<&str>) -> AppState {
+        AppState::new(settings, key.map(str::to_string))
+    }
+
+    #[test]
+    fn paused_indicator_wins_over_a_fresh_quota() {
+        let now = Instant::now();
+        let app = app_with(
+            Settings {
+                monitoring_enabled: false,
+                ..Settings::default()
+            },
+            Some("sk-test"),
+        );
+        *app.quota.lock().unwrap() = Some(quota_with_weekly_status(1));
+        app.monitor.lock().unwrap().last_ok = Some(now);
+
+        assert_eq!(app.build_view(now).indicator, Indicator::Paused);
+    }
+
+    #[test]
+    fn build_view_reports_both_quota_rows() {
+        let app = app_with(Settings::default(), Some("sk-test"));
+        *app.quota.lock().unwrap() = Some(quota_with_weekly_status(1));
+
+        let view = app.build_view(Instant::now());
+
+        assert!(view.interval.is_some());
+        assert!(view.weekly.is_some());
+        assert!(view.has_key);
+    }
+
+    #[test]
+    fn build_view_omits_a_non_applicable_row() {
+        let app = app_with(Settings::default(), Some("sk-test"));
+        *app.quota.lock().unwrap() = Some(quota_with_weekly_status(3));
+
+        let view = app.build_view(Instant::now());
+
+        assert!(view.weekly.is_none());
+        assert!(view.interval.is_some());
+    }
+
+    #[test]
+    fn build_view_reports_the_short_id_and_turns() {
+        let app = app_with(Settings::default(), Some("sk-test"));
+        {
+            let mut watch = app.watch.lock().unwrap();
+            watch.session_id = Some("e7bf25f2-dc2b-494a-b1ce-329474f6c67a".to_string());
+            watch.state = WatchState::Watching;
+        }
+
+        let view = app.build_view(Instant::now());
+
+        assert_eq!(view.watch.short_id.as_deref(), Some("e7bf25f2"));
+        assert_eq!(view.watch.state, WatchState::Watching);
+        // The turn counter belongs to the alarm episode, which has not
+        // counted any turns yet.
+        assert_eq!(view.watch.turns, 0);
+    }
+
+    #[test]
+    fn alarm_wins_over_the_watch_state() {
+        let app = app_with(Settings::default(), Some("sk-test"));
+        app.watch.lock().unwrap().state = WatchState::Ended;
+        app.alarm.lock().unwrap().fire(
+            Some("Fix the build".to_string()),
+            "it compiles now".to_string(),
+            Instant::now(),
+        );
+
+        let view = app.build_view(Instant::now());
+
+        assert_eq!(view.watch.state, WatchState::Alarm);
+        let alarm = view.alarm.as_ref().expect("the alarm should be shown");
+        assert_eq!(alarm.turns, 1);
+        assert_eq!(alarm.title.as_deref(), Some("Fix the build"));
+        assert_eq!(alarm.excerpt, "it compiles now");
+        assert_eq!(view.watch.turns, 1);
+    }
+
+    #[test]
+    fn watching_a_session_does_not_change_the_monitor() {
+        let app = app_with(Settings::default(), Some("sk-test"));
+        let before = {
+            let monitor = app.monitor.lock().unwrap();
+            (monitor.controller.is_enabled(), monitor.controller.next_delay())
+        };
+
+        app.watch.lock().unwrap().session_id = Some("e7bf25f2".to_string());
+
+        let after = {
+            let monitor = app.monitor.lock().unwrap();
+            (monitor.controller.is_enabled(), monitor.controller.next_delay())
+        };
+
+        assert_eq!(before, after);
+        assert!(after.0);
+        assert!(app.build_view(Instant::now()).monitoring);
+    }
+
+    #[test]
+    fn the_cadence_constants_are_what_the_design_pins() {
+        assert_eq!(POLL_INTERVAL, Duration::from_secs(300));
+        assert_eq!(STALE_AFTER, Duration::from_secs(600));
+        assert_eq!(
+            BACKOFF_LADDER,
+            [
+                Duration::from_secs(300),
+                Duration::from_secs(600),
+                Duration::from_secs(1200),
+                Duration::from_secs(1800),
+            ]
+        );
     }
 }
