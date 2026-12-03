@@ -11,23 +11,27 @@
 //! the frontend never has to merge partial updates.
 
 pub mod alarm;
+pub mod diagnostics;
 pub mod key;
 pub mod quota;
 pub mod session;
 pub mod settings;
 pub mod state;
 
+#[cfg(test)]
+pub mod test_support;
+
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use tauri::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, Wry};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow, WindowEvent, Wry};
 use tauri_plugin_autostart::ManagerExt as AutostartExt;
 use tauri_plugin_opener::OpenerExt;
 
 use crate::settings::Settings;
-use crate::state::{AppState, WatchState, WidgetState};
+use crate::state::{AppState, WatchState, WidgetState, MISSING_POLLS_BEFORE_ENDED};
 
 /// The id of the item that shows and hides the widget.
 const TRAY_TOGGLE: &str = "toggle";
@@ -49,6 +53,12 @@ const TRAY_QUIT: &str = "quit";
 /// The MiniMax console page the tray opens.
 const CONSOLE_URL: &str = "https://platform.minimax.io/console/usage";
 
+/// The label of the widget's window.
+const WINDOW_LABEL: &str = "main";
+
+/// The title the widget's window carries while nothing is wrong.
+const WINDOW_TITLE: &str = "MiniMax Usage";
+
 /// The live handles of the tray menu.
 ///
 /// Only the items whose label or whose check state changes are kept: the
@@ -65,7 +75,7 @@ struct TrayUi {
 /// Emits the widget state to the frontend.
 fn emit_view(app: &AppHandle, view: &WidgetState) {
     if let Err(error) = app.emit("widget-state", view) {
-        eprintln!("widget: could not emit the widget state: {error}");
+        diagnostics::log(&format!("could not emit the widget state: {error}"));
     }
 }
 
@@ -78,7 +88,27 @@ fn publish(app: &AppHandle) -> WidgetState {
     let view = app.state::<AppState>().build_view(Instant::now());
     emit_view(app, &view);
     refresh_tray(app, &view);
+    set_window_title(app, &view);
     view
+}
+
+/// Keeps the window's title in step with the card.
+///
+/// The title is what the operating system shows as the tooltip, so the error
+/// is visible even when the card is hidden behind other windows.
+fn set_window_title(app: &AppHandle, view: &WidgetState) {
+    let Some(window) = app.get_webview_window(WINDOW_LABEL) else {
+        return;
+    };
+
+    let title = match &view.error {
+        Some(error) => format!("{WINDOW_TITLE}: {error}"),
+        None => WINDOW_TITLE.to_string(),
+    };
+
+    if let Err(error) = window.set_title(&title) {
+        diagnostics::log(&format!("could not set the window title: {error}"));
+    }
 }
 
 /// The tray items, taken out of their lock.
@@ -88,16 +118,34 @@ fn publish(app: &AppHandle) -> WidgetState {
 /// holding the lock across that wait could deadlock against a command that
 /// runs on the main thread.
 fn tray_items(app: &AppHandle) -> Option<TrayUi> {
-    let tray = app.try_state::<Mutex<Option<TrayUi>>>()?;
+    let tray = app.try_state::<Mutex<TrayUi>>()?;
     let guard = tray.lock().ok()?;
-    guard.clone()
+    Some(guard.clone())
+}
+
+/// The check state of the tray's monitoring item.
+///
+/// The item is read under the lock rather than through a clone of the whole
+/// tray: only one field is needed, and cloning every item to read it is
+/// wasteful.
+fn monitoring_checked(app: &AppHandle) -> Option<bool> {
+    let tray = app.try_state::<Mutex<TrayUi>>()?;
+    let guard = tray.lock().ok()?;
+    guard.monitoring.is_checked().ok()
+}
+
+/// The check state of the tray's autostart item.
+fn autostart_checked(app: &AppHandle) -> Option<bool> {
+    let tray = app.try_state::<Mutex<TrayUi>>()?;
+    let guard = tray.lock().ok()?;
+    guard.autostart.is_checked().ok()
 }
 
 /// The label of the item that shows the watched session.
 fn watched_label(view: &WidgetState) -> String {
     match (&view.watch.short_id, &view.watch.title) {
         (Some(short_id), Some(title)) => format!("Watched session: {short_id} — \"{title}\""),
-        (Some(short_id), None) => format!("Watched session: {short_id}"),
+        (Some(short_id), None) => format!("Watched session: {short_id} — no title yet"),
         _ => "Watched session: none".to_string(),
     }
 }
@@ -109,7 +157,7 @@ fn refresh_tray(app: &AppHandle, view: &WidgetState) {
     };
 
     let visible = app
-        .get_webview_window("main")
+        .get_webview_window(WINDOW_LABEL)
         .and_then(|window| window.is_visible().ok())
         .unwrap_or(false);
 
@@ -125,7 +173,7 @@ fn refresh_tray(app: &AppHandle, view: &WidgetState) {
         Ok(enabled) => {
             let _ = ui.autostart.set_checked(enabled);
         }
-        Err(error) => eprintln!("widget: could not read the autostart state: {error}"),
+        Err(error) => diagnostics::log(&format!("could not read the autostart state: {error}")),
     }
 }
 
@@ -186,6 +234,10 @@ fn build_tray(app: &mut tauri::App) -> tauri::Result<TrayUi> {
 
     if let Some(icon) = app.default_window_icon() {
         builder = builder.icon(icon.clone());
+    } else {
+        // A tray without an icon is invisible, and the user would have no
+        // way of reaching the widget at all.
+        diagnostics::log("the tray has no icon: the app's default window icon is missing");
     }
 
     // The icon is kept alive by the app's resource table, so the handle
@@ -212,7 +264,7 @@ fn acknowledge_alarm(app: &AppHandle) {
 /// The card is where the alarm is shown, so showing it is an
 /// acknowledgement of the alarm.
 fn show_widget(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
+    if let Some(window) = app.get_webview_window(WINDOW_LABEL) {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
@@ -221,9 +273,24 @@ fn show_widget(app: &AppHandle) {
     acknowledge_alarm(app);
 }
 
+/// Acknowledges the alarm when the widget takes the focus.
+///
+/// The alarm is shown on the card, so looking at the widget is an
+/// acknowledgement of it.
+fn acknowledge_on_focus(window: &WebviewWindow) {
+    let app = window.app_handle().clone();
+
+    window.on_window_event(move |event| {
+        if let WindowEvent::Focused(true) = event {
+            acknowledge_alarm(&app);
+            publish(&app);
+        }
+    });
+}
+
 /// Shows or hides the widget.
 fn toggle_window(app: &AppHandle) {
-    let Some(window) = app.get_webview_window("main") else {
+    let Some(window) = app.get_webview_window(WINDOW_LABEL) else {
         return;
     };
 
@@ -249,7 +316,7 @@ fn apply_monitoring(app: &AppHandle, enabled: bool) {
         let mut settings = state.settings.lock().unwrap();
         settings.monitoring_enabled = enabled;
         if let Err(error) = settings.save() {
-            eprintln!("widget: could not save the settings: {error}");
+            diagnostics::log(&format!("could not save the settings: {error}"));
         }
     }
 }
@@ -262,15 +329,13 @@ fn handle_menu_event(app: &AppHandle, event: MenuEvent) {
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
                 if let Err(error) = refresh_quota(app).await {
-                    eprintln!("widget: the manual refresh failed: {error}");
+                    diagnostics::log(&format!("the manual refresh failed: {error}"));
                 }
             });
         }
         TRAY_MONITORING => {
             // The menu item carries the state the user just chose.
-            let enabled = tray_items(app)
-                .and_then(|ui| ui.monitoring.is_checked().ok())
-                .unwrap_or(false);
+            let enabled = monitoring_checked(app).unwrap_or(false);
             apply_monitoring(app, enabled);
             publish(app);
         }
@@ -284,20 +349,18 @@ fn handle_menu_event(app: &AppHandle, event: MenuEvent) {
         }
         TRAY_CONSOLE => {
             if let Err(error) = app.opener().open_url(CONSOLE_URL, None::<&str>) {
-                eprintln!("widget: could not open the MiniMax console: {error}");
+                diagnostics::log(&format!("could not open the MiniMax console: {error}"));
             }
         }
         TRAY_AUTOSTART => {
-            let wanted = tray_items(app)
-                .and_then(|ui| ui.autostart.is_checked().ok())
-                .unwrap_or(false);
+            let wanted = autostart_checked(app).unwrap_or(false);
             let result = if wanted {
                 app.autolaunch().enable()
             } else {
                 app.autolaunch().disable()
             };
             if let Err(error) = result {
-                eprintln!("widget: could not change the autostart state: {error}");
+                diagnostics::log(&format!("could not change the autostart state: {error}"));
             }
             // The check state is put back where the plugin says it belongs.
             publish(app);
@@ -339,21 +402,62 @@ fn start_watch(state: &AppState, session_id: &str) -> Result<(), String> {
     {
         let mut watch = state.watch.lock().unwrap();
         watch.session_id = Some(id.to_string());
-        watch.path = Some(path.clone());
         watch.tailer = Some(session::Tailer::new(path));
         watch.title = title;
         watch.state = WatchState::Watching;
+        // The watch is armed: a completion of this session rings the alarm.
+        watch.armed = true;
+        watch.missing_polls = 0;
     }
 
     {
         let mut settings = state.settings.lock().unwrap();
         settings.watched_session_id = Some(id.to_string());
         if let Err(error) = settings.save() {
-            eprintln!("widget: could not save the settings: {error}");
+            diagnostics::log(&format!("could not save the settings: {error}"));
         }
     }
 
     Ok(())
+}
+
+/// Why a quota fetch did not produce a quota.
+enum FetchError {
+    /// No API key is configured, so there was nothing to fetch with.
+    NoKey,
+    /// The request itself failed.
+    Request(String),
+}
+
+/// Fetches the quota once and stores it.
+///
+/// The monitor's timestamp and error are updated either way. A failed fetch
+/// leaves the last success where it was, so the countdown keeps running and
+/// the indicator goes stale because of the error rather than because the
+/// clock was cleared.
+async fn fetch_and_store(state: &AppState) -> Result<(), FetchError> {
+    let Some(key) = state.resolve_key() else {
+        return Err(FetchError::NoKey);
+    };
+
+    let now = Instant::now();
+
+    match quota::fetch(&key).await {
+        Ok(quota) => {
+            *state.quota.lock().unwrap() = Some(quota);
+            {
+                let mut monitor = state.monitor.lock().unwrap();
+                monitor.last_ok = Some(now);
+                monitor.last_error = None;
+                monitor.controller.record_success();
+            }
+            Ok(())
+        }
+        Err(error) => {
+            state.monitor.lock().unwrap().last_error = Some(error.clone());
+            Err(FetchError::Request(error))
+        }
+    }
 }
 
 /// Polls the MiniMax quota.
@@ -399,34 +503,21 @@ fn spawn_poll_loop(app: AppHandle) {
                 continue;
             }
 
-            let key = state.key.lock().unwrap().clone();
-            let Some(key) = key else {
-                // No key: tell the frontend, but do not count a failure.
-                publish(&app);
-                continue;
-            };
-
-            match quota::fetch(&key).await {
-                Ok(quota) => {
-                    *state.quota.lock().unwrap() = Some(quota);
-                    {
-                        let mut monitor = state.monitor.lock().unwrap();
-                        monitor.last_ok = Some(now);
-                        monitor.last_error = None;
-                        monitor.controller.record_success();
-                    }
+            match fetch_and_store(&state).await {
+                Ok(()) => {
                     backoff_until = None;
                     publish(&app);
                 }
-                Err(error) => {
+                Err(FetchError::NoKey) => {
+                    // No key: tell the frontend, but do not count a failure.
+                    publish(&app);
+                }
+                Err(FetchError::Request(error)) => {
                     let delay = {
                         let mut monitor = state.monitor.lock().unwrap();
-                        monitor.last_error = Some(error);
-                        // A failed poll means the value on screen is no longer
-                        // live, even if the last good poll was recent.
-                        monitor.last_ok = None;
                         monitor.controller.record_failure()
                     };
+                    diagnostics::log(&format!("the poll failed: {error}"));
                     backoff_until = Some(now + delay);
                     publish(&app);
                 }
@@ -466,26 +557,46 @@ fn spawn_watch_loop(app: AppHandle) {
                 let polled = watch.tailer.as_mut().map(|tailer| tailer.poll());
 
                 if let Some(result) = polled {
-                    if result.missing {
-                        // The transcript is gone: the session ended. The
-                        // tailer stays in place and the alarm is untouched.
+                    if result.rotated {
+                        // The transcript was rotated: it is a different
+                        // transcript, so the session it belonged to is over.
                         if watch.state != WatchState::Ended {
                             watch.state = WatchState::Ended;
+                            watch.armed = false;
                             changed = true;
                         }
-                    } else if !result.reset {
-                        // `reset` marks the lines of a poll as history: they
-                        // are ignored for this poll only, and the next poll
-                        // is processed normally.
-                        for line in &result.lines {
-                            if let Some(title) = session::title_from_line(line) {
-                                watch.title = Some(title);
-                                changed = true;
-                            }
+                    } else if result.unreadable {
+                        // The transcript could not be read right now. A file
+                        // that cannot be opened is not a file that is gone,
+                        // so nothing changes and the alarm stays armed.
+                    } else if result.missing {
+                        // The transcript is gone. The watch survives a few
+                        // misses before it gives up, so that a momentary
+                        // hiccup does not disarm the alarm for good.
+                        watch.missing_polls += 1;
+                        if watch.missing_polls >= MISSING_POLLS_BEFORE_ENDED
+                            && watch.state != WatchState::Ended
+                        {
+                            watch.state = WatchState::Ended;
+                            watch.armed = false;
+                            changed = true;
+                        }
+                    } else {
+                        watch.missing_polls = 0;
+                        if !result.reset {
+                            // `reset` marks the lines of a poll as history:
+                            // they are ignored for this poll only, and the
+                            // next poll is processed normally.
+                            for line in &result.lines {
+                                if let Some(title) = session::title_from_line(line) {
+                                    watch.title = Some(title);
+                                    changed = true;
+                                }
 
-                            if let Some(completion) = session::completion_from_line(line) {
-                                completions.push((watch.title.clone(), completion.excerpt));
-                                changed = true;
+                                if let Some(completion) = session::completion_from_line(line) {
+                                    completions.push((watch.title.clone(), completion.excerpt));
+                                    changed = true;
+                                }
                             }
                         }
                     }
@@ -514,11 +625,13 @@ fn spawn_watch_loop(app: AppHandle) {
             }
 
             if let Some(excerpt) = new_episode {
-                let _ = alarm::play_chime(&alarm::chime_path());
+                if let Err(error) = alarm::play_chime(&alarm::chime_path()) {
+                    diagnostics::log(&format!("the chime could not be played: {error}"));
+                }
                 // A toast that cannot be shown is the difference between
                 // "the user was told" and silence, so it is logged.
                 if let Err(error) = alarm::show_toast("Claude session finished", &excerpt) {
-                    eprintln!("widget: could not show the toast: {error}");
+                    diagnostics::log(&format!("could not show the toast: {error}"));
                 }
             }
 
@@ -553,7 +666,9 @@ fn spawn_alarm_loop(app: AppHandle) {
             if due {
                 // A failure to play is not fatal: the alarm still shows on
                 // the card.
-                let _ = alarm::play_chime(&alarm::chime_path());
+                if let Err(error) = alarm::play_chime(&alarm::chime_path()) {
+                    diagnostics::log(&format!("the chime could not be played: {error}"));
+                }
             }
         }
     });
@@ -590,8 +705,11 @@ fn save_key(app: AppHandle, key: String) -> Result<WidgetState, String> {
     }
 
     {
+        // The key is resolved again, so that the environment variable still
+        // wins over the key that was just saved — and the card says which
+        // one is in use.
         let state = app.state::<AppState>();
-        *state.key.lock().unwrap() = stored;
+        state.resolve_key();
     }
 
     Ok(publish(&app))
@@ -599,10 +717,10 @@ fn save_key(app: AppHandle, key: String) -> Result<WidgetState, String> {
 
 /// Turns the polling on or off.
 #[tauri::command]
-fn set_monitoring(app: AppHandle, enabled: bool) -> WidgetState {
+fn set_monitoring(app: AppHandle, enabled: bool) -> Result<WidgetState, String> {
     apply_monitoring(&app, enabled);
 
-    publish(&app)
+    Ok(publish(&app))
 }
 
 /// Starts watching a Claude session.
@@ -621,15 +739,18 @@ fn watch_session(app: AppHandle, session_id: String) -> Result<WidgetState, Stri
 
 /// Stops watching a session and acknowledges the alarm.
 #[tauri::command]
-fn unwatch_session(app: AppHandle) -> WidgetState {
+fn unwatch_session(app: AppHandle) -> Result<WidgetState, String> {
     {
         let state = app.state::<AppState>();
         let mut watch = state.watch.lock().unwrap();
         watch.session_id = None;
-        watch.path = None;
         watch.tailer = None;
         watch.title = None;
         watch.state = WatchState::NotWatched;
+        // The watch is not armed any more, so a completion that is still on
+        // its way does not ring the alarm.
+        watch.armed = false;
+        watch.missing_polls = 0;
     }
 
     acknowledge_alarm(&app);
@@ -639,19 +760,19 @@ fn unwatch_session(app: AppHandle) -> WidgetState {
         let mut settings = state.settings.lock().unwrap();
         settings.watched_session_id = None;
         if let Err(error) = settings.save() {
-            eprintln!("widget: could not save the settings: {error}");
+            diagnostics::log(&format!("could not save the settings: {error}"));
         }
     }
 
-    publish(&app)
+    Ok(publish(&app))
 }
 
 /// Acknowledges the alarm.
 #[tauri::command]
-fn ack_alarm(app: AppHandle) -> WidgetState {
+fn ack_alarm(app: AppHandle) -> Result<WidgetState, String> {
     acknowledge_alarm(&app);
 
-    publish(&app)
+    Ok(publish(&app))
 }
 
 /// The id of the most recent Claude session.
@@ -668,7 +789,7 @@ fn latest_session_id(_app: AppHandle) -> Option<String> {
 /// The monitoring flag is left alone: a manual refresh while the widget is
 /// paused does not turn the polling on.
 #[tauri::command]
-async fn refresh_now(app: AppHandle) -> Result<(), String> {
+async fn refresh_now(app: AppHandle) -> Result<WidgetState, String> {
     refresh_quota(app).await
 }
 
@@ -676,56 +797,38 @@ async fn refresh_now(app: AppHandle) -> Result<(), String> {
 ///
 /// A failed refresh is published as well: the card has to show that the
 /// value on screen is no longer live, instead of keeping the old one until
-/// the next poll.
-async fn refresh_quota(app: AppHandle) -> Result<(), String> {
+/// the next poll. The view is published before the error is returned, so the
+/// card is never a step behind the error it shows.
+async fn refresh_quota(app: AppHandle) -> Result<WidgetState, String> {
     let state = app.state::<AppState>();
 
-    let key = state
-        .key
-        .lock()
-        .unwrap()
-        .clone()
-        .ok_or_else(|| "no MiniMax API key is configured".to_string())?;
+    let outcome = fetch_and_store(&state).await;
+    let view = publish(&app);
 
-    let quota = match quota::fetch(&key).await {
-        Ok(quota) => quota,
-        Err(error) => {
-            // A failed refresh means the value on screen is no longer live,
-            // exactly as a failed poll does.
-            {
-                let mut monitor = state.monitor.lock().unwrap();
-                monitor.last_error = Some(error.clone());
-                monitor.last_ok = None;
-            }
-            publish(&app);
-            return Err(error);
-        }
-    };
-
-    let now = Instant::now();
-    {
-        *state.quota.lock().unwrap() = Some(quota);
+    match outcome {
+        Ok(()) => Ok(view),
+        Err(FetchError::NoKey) => Err("no MiniMax API key is configured".to_string()),
+        Err(FetchError::Request(error)) => Err(error),
     }
-    {
-        let mut monitor = state.monitor.lock().unwrap();
-        monitor.last_ok = Some(now);
-        monitor.last_error = None;
-        monitor.controller.record_success();
-    }
-
-    publish(&app);
-    Ok(())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // The settings are read once here: the key is resolved from them, and
+    // the app state keeps them.
+    let settings = Settings::load();
+    let resolution = key::resolve_all(
+        key::env_key().as_deref(),
+        settings.api_key.as_deref(),
+        &key::claude_settings_path(),
+    );
+
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.unminimize();
-                let _ = window.set_focus();
-            }
+            // The widget is shown and the alarm it may be ringing is
+            // acknowledged: the user is looking at it.
+            show_widget(app);
+            publish(app);
         }))
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .plugin(tauri_plugin_opener::init())
@@ -733,17 +836,23 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             None,
         ))
-        .manage(AppState::new(Settings::load(), key::resolve_default()))
+        .manage(AppState::new(settings, resolution))
         .setup(|app| {
+            // The window comes from the configuration; the alarm is
+            // acknowledged when the widget takes the focus.
+            if let Some(window) = app.get_webview_window(WINDOW_LABEL) {
+                acknowledge_on_focus(&window);
+            }
+
             // The chime file is written once, at startup: the alarm plays
             // it when a turn finishes.
             if let Err(error) = alarm::write_chime(&alarm::chime_path()) {
-                eprintln!("widget: could not write the chime file: {error}");
+                diagnostics::log(&format!("could not write the chime file: {error}"));
             }
 
             // Branding the toast as the widget rather than as the shell.
             if let Err(error) = alarm::ensure_app_id() {
-                eprintln!("widget: could not brand the toast: {error}");
+                diagnostics::log(&format!("could not brand the toast: {error}"));
             }
 
             // A watch restored from the settings goes through the same path
@@ -755,14 +864,14 @@ pub fn run() {
                 if let Some(id) = watched
                     && let Err(error) = start_watch(&state, &id)
                 {
-                    eprintln!("widget: could not restore the watched session: {error}");
+                    diagnostics::log(&format!("could not restore the watched session: {error}"));
                 }
             }
 
             // The tray icon lives in its own managed state, so that the
             // widget's state stays as it was.
             let tray = build_tray(app)?;
-            app.manage(Mutex::new(Some(tray)));
+            app.manage(Mutex::new(tray));
 
             let handle = app.handle().clone();
             spawn_poll_loop(handle.clone());
@@ -789,6 +898,60 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
+    use super::watched_label;
+    use crate::state::{Indicator, WatchState, WatchView, WidgetState};
+
+    /// A widget state that watches the given session.
+    fn view_with_watch(short_id: Option<&str>, title: Option<&str>) -> WidgetState {
+        WidgetState {
+            indicator: Indicator::Live,
+            interval: None,
+            weekly: None,
+            watch: WatchView {
+                state: WatchState::Watching,
+                short_id: short_id.map(str::to_string),
+                title: title.map(str::to_string),
+                turns: 0,
+            },
+            alarm: None,
+            has_key: true,
+            monitoring: true,
+            error: None,
+            key_source: None,
+        }
+    }
+
+    /// The tray names the watched session and its title.
+    #[test]
+    fn the_watched_session_label_names_the_session_and_its_title() {
+        let view = view_with_watch(Some("e7bf25f2"), Some("Fix the build"));
+
+        assert_eq!(
+            watched_label(&view),
+            "Watched session: e7bf25f2 — \"Fix the build\""
+        );
+    }
+
+    /// A watched session whose title is not known yet says so, rather than
+    /// showing a bare session id.
+    #[test]
+    fn a_watched_session_without_a_title_says_so() {
+        let view = view_with_watch(Some("e7bf25f2"), None);
+
+        assert_eq!(
+            watched_label(&view),
+            "Watched session: e7bf25f2 — no title yet"
+        );
+    }
+
+    /// Nothing is watched.
+    #[test]
+    fn no_watched_session_is_reported_as_none() {
+        let view = view_with_watch(None, None);
+
+        assert_eq!(watched_label(&view), "Watched session: none");
+    }
+
     /// Guards the configuration the later tasks build on: the widget's bundle
     /// identifier and its window geometry must not drift silently.
     ///
@@ -796,6 +959,7 @@ mod tests {
     /// `tauri::generate_context!()` because the macro requires `dist/` to exist
     /// at compile time and `dist/` is gitignored, so `cargo test` would fail on
     /// a clean checkout.
+    ///
     #[test]
     fn scaffold_builds() {
         let config_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tauri.conf.json");

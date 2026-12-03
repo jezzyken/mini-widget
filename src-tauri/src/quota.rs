@@ -101,10 +101,12 @@ pub fn parse(body: &str) -> Result<Quota, String> {
         serde_json::from_str(body).map_err(|e| format!("failed to parse quota response: {e}"))?;
 
     if envelope.base_resp.status_code != 0 {
-        return Err(format!(
-            "quota api returned status {}: {}",
-            envelope.base_resp.status_code, envelope.base_resp.status_msg
-        ));
+        let message = envelope.base_resp.status_msg.trim();
+        return Err(if message.is_empty() {
+            format!("quota api returned status {}", envelope.base_resp.status_code)
+        } else {
+            message.to_string()
+        });
     }
 
     let window = envelope
@@ -141,6 +143,18 @@ pub async fn fetch(key: &str) -> Result<Quota, String> {
     fetch_with(&client, key, &[PRIMARY_URL, FALLBACK_URL]).await
 }
 
+/// The message a failed HTTP response is reported with.
+///
+/// A rejected key and a rate limit are the two failures the user can act on,
+/// so they are named rather than numbered.
+fn message_for_status(url: &str, status: reqwest::StatusCode) -> String {
+    match status.as_u16() {
+        401 => "key rejected".to_string(),
+        429 => "rate limited, backing off".to_string(),
+        _ => format!("{url} returned HTTP {status}"),
+    }
+}
+
 /// Fetches the quota, trying each URL in turn.
 ///
 /// A request that fails, answers with a non-2xx status, or returns a body
@@ -159,7 +173,7 @@ pub async fn fetch_with(
                 Ok(body) => parse(&body),
                 Err(e) => Err(format!("failed to read response body from {url}: {e}")),
             },
-            Ok(response) => Err(format!("{url} returned HTTP {}", response.status())),
+            Ok(response) => Err(message_for_status(url, response.status())),
             Err(e) => Err(format!("{url} request failed: {e}")),
         };
 
@@ -284,5 +298,44 @@ mod tests {
     #[test]
     fn malformed_json_is_an_error() {
         assert!(parse("not json").is_err());
+    }
+
+    #[test]
+    fn an_unauthorized_response_is_reported_as_a_rejected_key() {
+        let message = message_for_status(PRIMARY_URL, reqwest::StatusCode::UNAUTHORIZED);
+
+        assert_eq!(message, "key rejected");
+    }
+
+    #[test]
+    fn a_rate_limited_response_is_reported_as_rate_limited() {
+        let message = message_for_status(PRIMARY_URL, reqwest::StatusCode::TOO_MANY_REQUESTS);
+
+        assert_eq!(message, "rate limited, backing off");
+    }
+
+    #[test]
+    fn another_status_is_reported_with_its_number() {
+        let message = message_for_status(PRIMARY_URL, reqwest::StatusCode::BAD_GATEWAY);
+
+        assert_eq!(message, format!("{PRIMARY_URL} returned HTTP 502 Bad Gateway"));
+    }
+
+    #[test]
+    fn a_status_message_is_reported_on_its_own() {
+        let body = r#"{"model_remains":[],"base_resp":{"status_code":1004,"status_msg":"bad key"}}"#;
+
+        let err = parse(body).expect_err("non-zero status_code should fail");
+
+        assert_eq!(err, "bad key");
+    }
+
+    #[test]
+    fn a_status_message_without_text_still_names_the_status_code() {
+        let body = r#"{"model_remains":[],"base_resp":{"status_code":1004,"status_msg":""}}"#;
+
+        let err = parse(body).expect_err("non-zero status_code should fail");
+
+        assert_eq!(err, "quota api returned status 1004");
     }
 }

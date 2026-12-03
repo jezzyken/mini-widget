@@ -229,8 +229,18 @@ pub fn short_id(id: &str) -> String {
 pub struct TailResult {
     /// The complete lines the transcript grew by since the last poll.
     pub lines: Vec<String>,
-    /// The transcript no longer exists.
+    /// The transcript is gone.
     pub missing: bool,
+    /// The transcript could not be read right now.
+    ///
+    /// A file that cannot be opened for a moment is not a file that is gone:
+    /// the two are different facts, and only the first one ends a session.
+    pub unreadable: bool,
+    /// The transcript was truncated or replaced.
+    ///
+    /// A transcript that was rotated is a different transcript, so the
+    /// session it belonged to is over.
+    pub rotated: bool,
     /// The lines are historical, not new turns.
     ///
     /// This is set on the poll that notices the transcript shrank, and on
@@ -245,6 +255,24 @@ pub struct TailResult {
     ///
     /// The caller must not treat the lines of such a poll as new turns.
     pub reset: bool,
+}
+
+impl TailResult {
+    /// A result that reports a file that could not be read.
+    ///
+    /// A file that is not there at all is missing; a file that is there but
+    /// cannot be opened right now is unreadable.
+    fn from_io_error(error: &std::io::Error) -> Self {
+        let missing = error.kind() == std::io::ErrorKind::NotFound;
+
+        TailResult {
+            lines: Vec::new(),
+            missing,
+            unreadable: !missing,
+            rotated: false,
+            reset: false,
+        }
+    }
 }
 
 /// Follows a Claude Code transcript while it grows.
@@ -265,6 +293,18 @@ pub struct Tailer {
     /// Whether the reader is still working through a transcript it had to
     /// start over. The lines it reports meanwhile are historical.
     pub suppress: bool,
+    /// How long the buffer was the last time it was parsed.
+    ///
+    /// An unchanged buffer is not parsed again: a stalled line of two
+    /// megabytes would otherwise cost two megabytes of JSON on every poll.
+    pub parsed_len: usize,
+    /// How often the buffer was parsed.
+    pub parses: u32,
+    /// The largest the buffer ever got.
+    ///
+    /// The cap is a high-water mark, so this is the number that says whether
+    /// the buffer stayed inside it.
+    pub high_water: usize,
 }
 
 impl Tailer {
@@ -288,6 +328,9 @@ impl Tailer {
             buffer: Vec::new(),
             idle_ticks: 0,
             suppress: false,
+            parsed_len: 0,
+            parses: 0,
+            high_water: 0,
         }
     }
 
@@ -299,12 +342,9 @@ impl Tailer {
     /// replaced — is re-read from the start, and the lines it produces are
     /// reported with `reset` set: they are history, not new turns.
     pub fn poll(&mut self) -> TailResult {
-        let Ok(metadata) = std::fs::metadata(&self.path) else {
-            return TailResult {
-                lines: Vec::new(),
-                missing: true,
-                reset: false,
-            };
+        let metadata = match std::fs::metadata(&self.path) {
+            Ok(metadata) => metadata,
+            Err(error) => return TailResult::from_io_error(&error),
         };
         let len = metadata.len();
 
@@ -316,6 +356,8 @@ impl Tailer {
             return TailResult {
                 lines: Vec::new(),
                 missing: false,
+                unreadable: false,
+                rotated: false,
                 reset: true,
             };
         }
@@ -323,44 +365,46 @@ impl Tailer {
         // The lines of this poll are historical if the reader is still
         // working through a transcript it had to start over.
         let mut reset = self.suppress;
+        let mut rotated = false;
 
         if len < self.offset {
             // The transcript was truncated or replaced: read it again from
             // the start. The lines that come back are history, not turns.
             self.offset = 0;
-            self.buffer.clear();
+            self.clear_buffer();
             self.suppress = true;
             reset = true;
+            rotated = true;
         }
 
-        let Some(chunk) = self.read_chunk() else {
-            // The file went away between the metadata call and the open.
-            return TailResult {
-                lines: Vec::new(),
-                missing: true,
-                reset: false,
-            };
+        let chunk = match self.read_chunk() {
+            Ok(chunk) => chunk,
+            Err(error) => return TailResult::from_io_error(&error),
         };
 
         let bytes_read = chunk.len() as u64;
         self.offset += bytes_read;
-        self.buffer.extend_from_slice(&chunk);
 
-        // Keep the buffer bounded: drop everything up to the last newline and
-        // resync there, so the partial line that follows it is still whole.
-        if self.buffer.len() > MAX_BUFFER_BYTES {
+        // Keep the buffer bounded: the cap is a high-water mark, so the
+        // check happens before the chunk is appended and not after it.
+        if self.buffer.len() + chunk.len() > MAX_BUFFER_BYTES {
+            // Drop everything up to the last newline and resync there, so the
+            // partial line that follows it is still whole.
             match self.buffer.iter().rposition(|byte| *byte == b'\n') {
                 Some(index) => {
                     self.buffer.drain(..=index);
                 }
-                None => self.buffer.clear(),
+                None => self.clear_buffer(),
             }
             // A single line longer than the cap cannot be resynced: there is
             // no newline left to cut at, so the rest of it goes too.
-            if self.buffer.len() > MAX_BUFFER_BYTES {
-                self.buffer.clear();
+            if self.buffer.len() + chunk.len() > MAX_BUFFER_BYTES {
+                self.clear_buffer();
             }
         }
+
+        self.buffer.extend_from_slice(&chunk);
+        self.high_water = self.high_water.max(self.buffer.len());
 
         let mut lines = Vec::new();
         if let Some(index) = self.buffer.iter().rposition(|byte| *byte == b'\n') {
@@ -383,10 +427,17 @@ impl Tailer {
             // Once it has stayed quiet long enough, a line that parses as a
             // JSON object is complete even without its newline.
             self.idle_ticks += 1;
-            if self.idle_ticks >= IDLE_TICKS_BEFORE_FLUSH && is_json_object(&self.buffer) {
-                lines.push(String::from_utf8_lossy(&self.buffer).into_owned());
-                self.buffer.clear();
-                self.idle_ticks = 0;
+            // An unchanged buffer is not parsed again: the parse is the
+            // expensive part, and the buffer only changes when the writer
+            // writes.
+            if self.idle_ticks >= IDLE_TICKS_BEFORE_FLUSH && self.buffer.len() != self.parsed_len {
+                self.parsed_len = self.buffer.len();
+                self.parses += 1;
+                if is_json_object(&self.buffer) {
+                    lines.push(String::from_utf8_lossy(&self.buffer).into_owned());
+                    self.clear_buffer();
+                    self.idle_ticks = 0;
+                }
             }
         }
 
@@ -399,21 +450,30 @@ impl Tailer {
         TailResult {
             lines,
             missing: false,
+            unreadable: false,
+            rotated,
             reset,
         }
     }
 
+    /// Empties the buffer and forgets that it was ever parsed.
+    fn clear_buffer(&mut self) {
+        self.buffer.clear();
+        self.parsed_len = 0;
+    }
+
     /// Reads at most [`MAX_READ_PER_TICK`] bytes from the current offset.
-    fn read_chunk(&mut self) -> Option<Vec<u8>> {
-        let mut file = std::fs::File::open(&self.path).ok()?;
-        file.seek(SeekFrom::Start(self.offset)).ok()?;
+    ///
+    /// The error is handed back rather than swallowed, so that the caller can
+    /// tell a file that is gone from a file that cannot be opened right now.
+    fn read_chunk(&mut self) -> Result<Vec<u8>, std::io::Error> {
+        let mut file = std::fs::File::open(&self.path)?;
+        file.seek(SeekFrom::Start(self.offset))?;
 
         let mut chunk = Vec::new();
-        file.take(MAX_READ_PER_TICK)
-            .read_to_end(&mut chunk)
-            .ok()?;
+        file.take(MAX_READ_PER_TICK).read_to_end(&mut chunk)?;
 
-        Some(chunk)
+        Ok(chunk)
     }
 }
 
@@ -493,6 +553,7 @@ fn modified_at(path: &Path) -> SystemTime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TempDir;
 
     /// Builds an assistant line from raw JSON fragments.
     ///
@@ -683,14 +744,12 @@ mod tests {
     /// A session id shaped like the ones Claude Code writes.
     const UUID: &str = "e7bf25f2-dc2b-494a-b1ce-329474f6c67a";
 
-    /// A fresh, empty `projects` root for one test, named after the test so
-    /// that tests never share state and a leftover directory from an earlier
-    /// run cannot influence the result.
-    fn temp_root(test_name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("minimax_usage_widget_session_{test_name}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("failed to create temp root");
-        dir
+    /// A fresh, empty `projects` root for one test.
+    ///
+    /// The directory has a unique name and is removed when it is dropped, so
+    /// that two checkouts never share it and nothing is left behind.
+    fn temp_root(test_name: &str) -> TempDir {
+        TempDir::new(test_name)
     }
 
     /// Writes `body` to `path`, creating the parent directories.
@@ -711,7 +770,8 @@ mod tests {
 
     #[test]
     fn resolves_a_main_transcript() {
-        let root = temp_root("resolves_a_main_transcript");
+        let dir = temp_root("resolves_a_main_transcript");
+        let root = dir.path();
         let transcript = root.join("proj").join(format!("{UUID}.jsonl"));
         write_file(&transcript, "{}\n");
 
@@ -722,7 +782,8 @@ mod tests {
 
     #[test]
     fn subagent_stems_are_rejected() {
-        let root = temp_root("subagent_stems_are_rejected");
+        let dir = temp_root("subagent_stems_are_rejected");
+        let root = dir.path();
         write_file(
             &root
                 .join("proj")
@@ -743,7 +804,8 @@ mod tests {
 
     #[test]
     fn missing_session_is_an_error() {
-        let root = temp_root("missing_session_is_an_error");
+        let dir = temp_root("missing_session_is_an_error");
+        let root = dir.path();
 
         let error =
             resolve_session(&root, UUID).expect_err("an absent transcript should not resolve");
@@ -756,7 +818,8 @@ mod tests {
 
     #[test]
     fn newest_duplicate_wins() {
-        let root = temp_root("newest_duplicate_wins");
+        let dir = temp_root("newest_duplicate_wins");
+        let root = dir.path();
         let older = root.join("proj-a").join(format!("{UUID}.jsonl"));
         let newer = root.join("proj-b").join(format!("{UUID}.jsonl"));
         write_file(&older, "{}\n");
@@ -772,7 +835,8 @@ mod tests {
 
     #[test]
     fn latest_skips_subagent_files() {
-        let root = temp_root("latest_skips_subagent_files");
+        let dir = temp_root("latest_skips_subagent_files");
+        let root = dir.path();
         let transcript = root.join("proj").join(format!("{UUID}.jsonl"));
         write_file(&transcript, "{}\n");
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -792,7 +856,8 @@ mod tests {
 
     #[test]
     fn latest_ignores_non_uuid_stems() {
-        let root = temp_root("latest_ignores_non_uuid_stems");
+        let dir = temp_root("latest_ignores_non_uuid_stems");
+        let root = dir.path();
         write_file(&root.join("proj").join("notes.jsonl"), "{}\n");
 
         assert!(latest_session_id(&root).is_none());
@@ -800,7 +865,8 @@ mod tests {
 
     #[test]
     fn title_is_the_last_one_in_the_first_mebibyte() {
-        let root = temp_root("title_is_the_last_one_in_the_first_mebibyte");
+        let dir = temp_root("title_is_the_last_one_in_the_first_mebibyte");
+        let root = dir.path();
         let transcript = root.join("proj").join(format!("{UUID}.jsonl"));
         write_file(
             &transcript,
@@ -830,7 +896,8 @@ mod tests {
 
     #[test]
     fn title_is_none_when_absent() {
-        let root = temp_root("title_is_none_when_absent");
+        let dir = temp_root("title_is_none_when_absent");
+        let root = dir.path();
         let transcript = root.join("proj").join(format!("{UUID}.jsonl"));
         write_file(&transcript, "{}\n");
 
@@ -843,11 +910,14 @@ mod tests {
     }
 
     /// A transcript file for one tailer test, in a fresh temp directory.
-    fn temp_transcript(test_name: &str) -> PathBuf {
+    ///
+    /// The directory comes with the path, so that it lives as long as the
+    /// test does.
+    fn temp_transcript(test_name: &str) -> (TempDir, PathBuf) {
         let dir = temp_root(test_name);
         let path = dir.join("transcript.jsonl");
         write_file(&path, "");
-        path
+        (dir, path)
     }
 
     /// Appends `body` to the file at `path`.
@@ -870,7 +940,7 @@ mod tests {
 
     #[test]
     fn arming_does_not_replay_old_turns() {
-        let path = temp_transcript("arming_does_not_replay_old_turns");
+        let (_dir, path) = temp_transcript("arming_does_not_replay_old_turns");
         append_to(&path, &format!("{}\n", completing_line()));
 
         let mut tailer = Tailer::new(path);
@@ -882,7 +952,7 @@ mod tests {
 
     #[test]
     fn appended_completion_is_detected_once() {
-        let path = temp_transcript("appended_completion_is_detected_once");
+        let (_dir, path) = temp_transcript("appended_completion_is_detected_once");
         let mut tailer = Tailer::new(path.clone());
 
         append_to(&path, &format!("{}\n", completing_line()));
@@ -900,7 +970,8 @@ mod tests {
 
     #[test]
     fn transcript_appearing_later_is_not_replayed() {
-        let path = temp_root("transcript_appearing_later_is_not_replayed").join("transcript.jsonl");
+        let dir = temp_root("transcript_appearing_later_is_not_replayed");
+        let path = dir.join("transcript.jsonl");
         assert!(!path.exists(), "the transcript must not exist yet");
 
         let mut tailer = Tailer::new(path.clone());
@@ -929,7 +1000,7 @@ mod tests {
 
     #[test]
     fn arming_on_existing_transcript_reads_only_later_lines() {
-        let path = temp_transcript("arming_on_existing_transcript_reads_only_later_lines");
+        let (_dir, path) = temp_transcript("arming_on_existing_transcript_reads_only_later_lines");
         append_to(&path, &format!("{}\n", completing_line()));
 
         let mut tailer = Tailer::new(path.clone());
@@ -947,7 +1018,7 @@ mod tests {
 
     #[test]
     fn partial_line_does_not_fire() {
-        let path = temp_transcript("partial_line_does_not_fire");
+        let (_dir, path) = temp_transcript("partial_line_does_not_fire");
         let mut tailer = Tailer::new(path.clone());
 
         append_to(&path, &completing_line()[..40]);
@@ -959,7 +1030,7 @@ mod tests {
 
     #[test]
     fn partial_line_fires_when_the_rest_arrives() {
-        let path = temp_transcript("partial_line_fires_when_the_rest_arrives");
+        let (_dir, path) = temp_transcript("partial_line_fires_when_the_rest_arrives");
         let mut tailer = Tailer::new(path.clone());
         let line = completing_line();
 
@@ -975,7 +1046,7 @@ mod tests {
 
     #[test]
     fn trailing_buffer_is_flushed_after_three_idle_ticks() {
-        let path = temp_transcript("trailing_buffer_is_flushed_after_three_idle_ticks");
+        let (_dir, path) = temp_transcript("trailing_buffer_is_flushed_after_three_idle_ticks");
         let mut tailer = Tailer::new(path.clone());
 
         // A complete JSON object with no terminating newline.
@@ -992,7 +1063,7 @@ mod tests {
 
     #[test]
     fn unparseable_buffer_is_not_flushed() {
-        let path = temp_transcript("unparseable_buffer_is_not_flushed");
+        let (_dir, path) = temp_transcript("unparseable_buffer_is_not_flushed");
         let mut tailer = Tailer::new(path.clone());
 
         append_to(&path, r#"{"type":"assis"#);
@@ -1004,7 +1075,7 @@ mod tests {
 
     #[test]
     fn shrinking_file_resets_and_suppresses() {
-        let path = temp_transcript("shrinking_file_resets_and_suppresses");
+        let (_dir, path) = temp_transcript("shrinking_file_resets_and_suppresses");
         append_to(&path, &"x".repeat(200));
         let mut tailer = Tailer::new(path.clone());
 
@@ -1014,6 +1085,7 @@ mod tests {
         let result = tailer.poll();
 
         assert!(result.reset, "a shrinking file must be re-read from zero");
+        assert!(result.rotated, "a shrinking file must be reported as rotated");
         assert_eq!(result.lines.len(), 1);
         assert_eq!(result.lines[0], completing_line());
 
@@ -1027,7 +1099,7 @@ mod tests {
 
     #[test]
     fn a_re_read_that_spans_polls_stays_historical() {
-        let path = temp_transcript("a_re_read_that_spans_polls_stays_historical");
+        let (_dir, path) = temp_transcript("a_re_read_that_spans_polls_stays_historical");
         append_to(&path, &"x".repeat(8 * 1024 * 1024));
         let mut tailer = Tailer::new(path.clone());
 
@@ -1065,7 +1137,7 @@ mod tests {
 
     #[test]
     fn offset_advances_by_bytes_actually_read() {
-        let path = temp_transcript("offset_advances_by_bytes_actually_read");
+        let (_dir, path) = temp_transcript("offset_advances_by_bytes_actually_read");
         let mut tailer = Tailer::new(path.clone());
 
         append_to(&path, &"x".repeat(100));
@@ -1076,7 +1148,7 @@ mod tests {
 
     #[test]
     fn missing_file_is_reported() {
-        let path = temp_transcript("missing_file_is_reported");
+        let (_dir, path) = temp_transcript("missing_file_is_reported");
         let mut tailer = Tailer::new(path.clone());
 
         std::fs::remove_file(&path).expect("failed to remove file");
@@ -1084,12 +1156,41 @@ mod tests {
         let result = tailer.poll();
 
         assert!(result.missing, "an absent transcript must be reported");
+        assert!(
+            !result.unreadable,
+            "a file that is gone is not a file that cannot be read"
+        );
         assert!(result.lines.is_empty());
+    }
+
+    /// A file that cannot be opened is not a file that is gone.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_cannot_be_opened_is_unreadable_rather_than_missing() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let (_dir, path) = temp_transcript("a_file_that_cannot_be_opened_is_unreadable");
+        let mut tailer = Tailer::new(path.clone());
+
+        // The file exists, but it is locked against every other reader.
+        let _lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .expect("failed to lock the transcript");
+
+        let result = tailer.poll();
+
+        assert!(!result.missing, "the transcript is still there");
+        assert!(
+            result.unreadable,
+            "a transcript that cannot be opened right now is unreadable"
+        );
     }
 
     #[test]
     fn oversized_buffer_is_capped() {
-        let path = temp_transcript("oversized_buffer_is_capped");
+        let (_dir, path) = temp_transcript("oversized_buffer_is_capped");
         let mut tailer = Tailer::new(path.clone());
 
         // Nine mebibytes without a newline, then a newline and a completing
@@ -1118,6 +1219,84 @@ mod tests {
         assert!(
             lines.iter().any(|line| line == &completing_line()),
             "the completing line must still be detected after the resync"
+        );
+    }
+
+    #[test]
+    fn the_buffer_never_grows_past_the_cap() {
+        let (_dir, path) = temp_transcript("the_buffer_never_grows_past_the_cap");
+        let mut tailer = Tailer::new(path.clone());
+
+        append_to(&path, &"x".repeat(9 * 1024 * 1024));
+
+        for _ in 0..4 {
+            tailer.poll();
+        }
+
+        assert!(
+            tailer.high_water <= MAX_BUFFER_BYTES,
+            "the buffer reached {} bytes",
+            tailer.high_water
+        );
+    }
+
+    /// The buffer cap is a high-water mark: a transcript of exactly the cap's
+    /// size fills the buffer to the brim, and one byte more does not push it
+    /// over.
+    #[test]
+    fn the_buffer_cap_is_exact() {
+        let (_dir, path) = temp_transcript("the_buffer_cap_is_exact");
+        let mut tailer = Tailer::new(path.clone());
+
+        // Exactly the cap, without a newline: the buffer holds all of it.
+        append_to(&path, &"x".repeat(MAX_BUFFER_BYTES));
+
+        for _ in 0..3 {
+            tailer.poll();
+        }
+
+        assert_eq!(tailer.buffer.len(), MAX_BUFFER_BYTES);
+        assert_eq!(tailer.high_water, MAX_BUFFER_BYTES);
+
+        // One byte more: the buffer is resynced and stays inside the cap.
+        append_to(&path, "x");
+
+        for _ in 0..2 {
+            tailer.poll();
+        }
+
+        assert!(
+            tailer.high_water <= MAX_BUFFER_BYTES,
+            "the buffer reached {} bytes",
+            tailer.high_water
+        );
+    }
+
+    #[test]
+    fn an_unchanged_buffer_is_not_parsed_again() {
+        let (_dir, path) = temp_transcript("an_unchanged_buffer_is_not_parsed_again");
+        let mut tailer = Tailer::new(path.clone());
+
+        // A line that never gets its newline and never becomes a JSON
+        // object: the buffer stays as it is, and parsing it again would cost
+        // megabytes of JSON on every poll.
+        append_to(&path, r#"{"type":"assis"#);
+
+        for _ in 0..3 {
+            assert!(tailer.poll().lines.is_empty());
+        }
+
+        let parses = tailer.parses;
+        assert_eq!(parses, 1, "the stalled line is parsed once");
+
+        for _ in 0..5 {
+            assert!(tailer.poll().lines.is_empty());
+        }
+
+        assert_eq!(
+            tailer.parses,
+            parses,
+            "an unchanged buffer must not be parsed again"
         );
     }
 }

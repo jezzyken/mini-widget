@@ -22,6 +22,17 @@ fn default_true() -> bool {
     true
 }
 
+/// Reads a boolean that may be `null`.
+///
+/// A `null` means "the default", not "the file is broken": one missing value
+/// must not cost the user the rest of the config, the API key above all.
+fn null_to_true<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(true))
+}
+
 /// The widget's persisted settings.
 ///
 /// `Default` is implemented by hand rather than derived: a derived `Default`
@@ -33,7 +44,7 @@ pub struct Settings {
     #[serde(default)]
     pub api_key: Option<String>,
     /// Whether the widget is currently polling for usage.
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", deserialize_with = "null_to_true")]
     pub monitoring_enabled: bool,
     /// Claude session id whose usage the widget follows, if any.
     #[serde(default)]
@@ -88,6 +99,10 @@ impl Settings {
     }
 
     /// Saves the settings to `path`, creating the parent directory if needed.
+    ///
+    /// The file is written next to its target and renamed over it. A crash in
+    /// the middle of the write therefore leaves the old config alone instead
+    /// of a half-written one, which would cost the user their API key.
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)
@@ -95,27 +110,25 @@ impl Settings {
         }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| format!("failed to serialize settings: {e}"))?;
-        std::fs::write(path, json).map_err(|e| format!("failed to write {}: {e}", path.display()))
+
+        let temp_path = path.with_extension("json.tmp");
+        std::fs::write(&temp_path, json)
+            .map_err(|e| format!("failed to write {}: {e}", temp_path.display()))?;
+        std::fs::rename(&temp_path, path)
+            .map_err(|e| format!("failed to replace {}: {e}", path.display()))?;
+
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A fresh, empty directory for one test, named after the test so that
-    /// tests never share state and a leftover directory from an earlier run
-    /// cannot influence the result.
-    fn temp_dir_for(test_name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("minimax_usage_widget_settings_{test_name}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("failed to create temp dir");
-        dir
-    }
+    use crate::test_support::TempDir;
 
     #[test]
     fn missing_file_yields_defaults() {
-        let dir = temp_dir_for("missing_file_yields_defaults");
+        let dir = TempDir::new("missing_file_yields_defaults");
         let path = dir.join("config.json");
 
         let settings = Settings::load_from(&path);
@@ -127,7 +140,7 @@ mod tests {
 
     #[test]
     fn existing_file_is_read() {
-        let dir = temp_dir_for("existing_file_is_read");
+        let dir = TempDir::new("existing_file_is_read");
         let path = dir.join("config.json");
         std::fs::write(
             &path,
@@ -147,7 +160,7 @@ mod tests {
 
     #[test]
     fn absent_monitoring_field_defaults_to_true() {
-        let dir = temp_dir_for("absent_monitoring_field_defaults_to_true");
+        let dir = TempDir::new("absent_monitoring_field_defaults_to_true");
         let path = dir.join("config.json");
         std::fs::write(&path, r#"{"api_key":"sk-cp-x"}"#).expect("failed to write config");
 
@@ -159,7 +172,7 @@ mod tests {
 
     #[test]
     fn malformed_json_yields_defaults() {
-        let dir = temp_dir_for("malformed_json_yields_defaults");
+        let dir = TempDir::new("malformed_json_yields_defaults");
         let path = dir.join("config.json");
         std::fs::write(&path, "not json").expect("failed to write config");
 
@@ -172,7 +185,7 @@ mod tests {
 
     #[test]
     fn round_trip_preserves_all_fields() {
-        let dir = temp_dir_for("round_trip_preserves_all_fields");
+        let dir = TempDir::new("round_trip_preserves_all_fields");
         let path = dir.join("config.json");
         let settings = Settings {
             api_key: Some("sk-cp-y".to_string()),
@@ -188,7 +201,7 @@ mod tests {
 
     #[test]
     fn save_to_creates_parent_directory() {
-        let dir = temp_dir_for("save_to_creates_parent_directory");
+        let dir = TempDir::new("save_to_creates_parent_directory");
         let path = dir.join("nested").join("dir").join("config.json");
 
         let settings = Settings {
@@ -199,5 +212,70 @@ mod tests {
         settings.save_to(&path).expect("save_to failed");
 
         assert!(path.exists());
+    }
+
+    #[test]
+    fn a_null_monitoring_value_keeps_the_rest_of_the_file() {
+        let dir = TempDir::new("a_null_monitoring_value_keeps_the_rest_of_the_file");
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"api_key":"sk-cp-x","monitoring_enabled":null}"#,
+        )
+        .expect("failed to write config");
+
+        let settings = Settings::load_from(&path);
+
+        assert_eq!(settings.api_key.as_deref(), Some("sk-cp-x"));
+        assert!(settings.monitoring_enabled);
+    }
+
+    #[test]
+    fn saving_leaves_no_temporary_file_behind() {
+        let dir = TempDir::new("saving_leaves_no_temporary_file_behind");
+        let path = dir.join("config.json");
+        let settings = Settings {
+            api_key: Some("sk-cp-z".to_string()),
+            monitoring_enabled: true,
+            watched_session_id: None,
+        };
+
+        settings.save_to(&path).expect("save_to failed");
+
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .expect("failed to read the temp dir")
+            .map(|entry| entry.expect("failed to read a dir entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["config.json".to_string()]);
+    }
+
+    #[test]
+    fn saving_replaces_an_existing_file() {
+        let dir = TempDir::new("saving_replaces_an_existing_file");
+        let path = dir.join("config.json");
+        std::fs::write(&path, r#"{"api_key":"sk-cp-old"}"#).expect("failed to write config");
+
+        let settings = Settings {
+            api_key: Some("sk-cp-new".to_string()),
+            monitoring_enabled: true,
+            watched_session_id: None,
+        };
+        settings.save_to(&path).expect("save_to failed");
+
+        assert_eq!(
+            Settings::load_from(&path).api_key.as_deref(),
+            Some("sk-cp-new")
+        );
+    }
+
+    #[test]
+    fn the_config_path_is_pinned() {
+        let path = Settings::config_path();
+
+        assert_eq!(path.file_name().and_then(|n| n.to_str()), Some("config.json"));
+        assert_eq!(
+            path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()),
+            Some("com.minimaxusage.widget")
+        );
     }
 }

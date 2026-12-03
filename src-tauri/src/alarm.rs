@@ -11,6 +11,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+// `PlaySoundEx`, which the `windows` crate does not expose.
+//
+// The signature is written with plain types so that the crate does not need
+// the `Win32_Foundation` feature for `HMODULE`.
+windows::core::link!("winmm.dll" "system" fn PlaySoundEx(
+    pszSound: *const u16,
+    hmod: *mut std::ffi::c_void,
+    fdwFlags: u32,
+) -> i32);
+
 /// How long the alarm waits before chiming again.
 pub const REPEAT_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -149,9 +159,28 @@ pub fn write_chime(path: &Path) -> Result<(), String> {
 }
 
 /// Plays the WAV file at `path` without blocking the caller.
+///
+/// The file is rewritten and the play is retried once when the first attempt
+/// fails: a chime that a temp-directory cleanup took away must not silence
+/// the alarm.
 pub fn play_chime(path: &Path) -> Result<(), String> {
-    use windows::core::PCWSTR;
-    use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FILENAME};
+    match play_sound(path) {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            write_chime(path).map_err(|error| {
+                format!("{first}, and the chime could not be rewritten: {error}")
+            })?;
+            play_sound(path).map_err(|second| format!("{first}; {second}"))
+        }
+    }
+}
+
+/// Plays the WAV file at `path` once, without blocking the caller.
+///
+/// `PlaySoundEx` is used rather than `PlaySoundW`, because it can be told
+/// not to take over the audio device.
+fn play_sound(path: &Path) -> Result<(), String> {
+    use windows::Win32::Media::Audio::{SND_ASYNC, SND_FILENAME, SND_NODEFAULT};
 
     let wide: Vec<u16> = path
         .to_string_lossy()
@@ -159,10 +188,16 @@ pub fn play_chime(path: &Path) -> Result<(), String> {
         .chain(std::iter::once(0))
         .collect();
 
-    let played =
-        unsafe { PlaySoundW(PCWSTR(wide.as_ptr()), None, SND_FILENAME | SND_ASYNC) }.as_bool();
-    if !played {
-        return Err(format!("PlaySoundW failed for {}", path.display()));
+    let played = unsafe {
+        PlaySoundEx(
+            wide.as_ptr(),
+            std::ptr::null_mut(),
+            (SND_FILENAME | SND_ASYNC | SND_NODEFAULT).0,
+        )
+    };
+
+    if played == 0 {
+        return Err(format!("PlaySoundEx failed for {}", path.display()));
     }
     Ok(())
 }
@@ -260,18 +295,13 @@ impl AlarmEpisode {
         &self.excerpt
     }
 
-    /// Records that a turn has finished at `now`.
+    /// Records that a turn has finished.
     ///
     /// Returns `true` when the episode starts, which is the moment the toast
     /// is shown. A turn that finishes while the episode is already ringing
     /// only bumps the turn count: it leaves the chime interval alone, so the
     /// thirty-second grid is not pushed out by every new turn.
-    ///
-    /// The timestamp is not used by the state machine itself — the chime grid
-    /// hangs off the last chime, not off the last turn — but it is part of the
-    /// interface so that the caller can hand over the same instant it uses
-    /// for [`AlarmEpisode::due`].
-    pub fn fire(&mut self, title: Option<String>, excerpt: String, _now: Instant) -> bool {
+    pub fn fire(&mut self, title: Option<String>, excerpt: String) -> bool {
         self.title = title;
         self.excerpt = excerpt;
 
@@ -390,9 +420,8 @@ mod tests {
     #[test]
     fn fire_starts_an_episode() {
         let mut episode = AlarmEpisode::new();
-        let now = Instant::now();
 
-        let started = episode.fire(Some("Session".to_owned()), "Done.".to_owned(), now);
+        let started = episode.fire(Some("Session".to_owned()), "Done.".to_owned());
 
         assert!(started);
         assert!(episode.is_ringing());
@@ -406,10 +435,10 @@ mod tests {
         let mut episode = AlarmEpisode::new();
         let t0 = Instant::now();
 
-        episode.fire(None, "first".to_owned(), t0);
+        episode.fire(None, "first".to_owned());
         episode.mark_chimed(t0);
 
-        let started = episode.fire(None, "second".to_owned(), t0 + Duration::from_secs(5));
+        let started = episode.fire(None, "second".to_owned());
 
         assert!(!started, "the episode is already ringing");
         assert_eq!(episode.turns(), 2);
@@ -428,7 +457,7 @@ mod tests {
     fn acknowledge_clears_everything() {
         let mut episode = AlarmEpisode::new();
 
-        episode.fire(Some("Session".to_owned()), "Done.".to_owned(), Instant::now());
+        episode.fire(Some("Session".to_owned()), "Done.".to_owned());
         episode.acknowledge();
 
         assert!(!episode.is_ringing());

@@ -1,13 +1,13 @@
 //! The poll controller, the status indicator shown in the card's header, and
 //! the view types the frontend renders.
 
-use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
 use crate::alarm::AlarmEpisode;
+use crate::key;
 use crate::quota::{Quota, QuotaWindow};
 use crate::session::{self, Tailer};
 use crate::settings::Settings;
@@ -36,7 +36,15 @@ pub struct RowView {
     /// Whether the window is used up.
     pub exhausted: bool,
     /// Milliseconds until the window resets.
+    ///
+    /// This is display-only: the rollover is decided by the window's end
+    /// time, not by this countdown.
     pub resets_in_ms: i64,
+    /// Whether the window is over, whatever the countdown says.
+    ///
+    /// The end time the API reports is absolute, so it is the only honest
+    /// answer to "has this window rolled over yet".
+    pub over: bool,
 }
 
 /// How often a healthy poll runs.
@@ -53,6 +61,21 @@ pub const BACKOFF_LADDER: [Duration; 4] = [
     Duration::from_secs(1800),
 ];
 
+/// How many consecutive polls must not find the transcript before the watch
+/// is treated as ended.
+///
+/// A transcript that cannot be read for a moment is not a transcript that is
+/// gone, so the watch survives a few misses before it gives up.
+pub const MISSING_POLLS_BEFORE_ENDED: u32 = 3;
+
+/// The current time in epoch milliseconds.
+pub fn epoch_ms_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 /// Takes the time that passed since the last successful poll off a row's
 /// countdown.
 ///
@@ -68,7 +91,10 @@ fn age_row(row: Option<RowView>, elapsed_ms: i64) -> Option<RowView> {
 
 /// Builds the row for a usage window, or `None` when the window does not
 /// apply to the plan and must be hidden.
-pub fn row_from_window(label: &str, window: &QuotaWindow) -> Option<RowView> {
+///
+/// `now_ms` is the current time in epoch milliseconds: it decides whether
+/// the window has already rolled over.
+pub fn row_from_window(label: &str, window: &QuotaWindow, now_ms: i64) -> Option<RowView> {
     if !window.is_applicable() {
         return None;
     }
@@ -78,19 +104,28 @@ pub fn row_from_window(label: &str, window: &QuotaWindow) -> Option<RowView> {
         remaining_percent: window.remaining_percent,
         exhausted: window.is_exhausted(),
         resets_in_ms: window.resets_in_ms,
+        over: window.end_time_ms <= now_ms,
     })
 }
 
 /// The indicator the header shows, given the monitoring flag, whether a quota
-/// has been fetched, and when the last fetch succeeded.
+/// has been fetched, when the last fetch succeeded, and whether the last
+/// fetch failed.
+///
+/// A failed fetch leaves the last success where it was, so the staleness has
+/// to come from the error itself rather than from a clock that was cleared.
 pub fn compute_indicator(
     monitoring: bool,
     has_quota: bool,
     last_ok: Option<Instant>,
+    failed: bool,
     now: Instant,
 ) -> Indicator {
     if !monitoring {
         return Indicator::Paused;
+    }
+    if failed {
+        return Indicator::Stale;
     }
     if !has_quota {
         return Indicator::NoData;
@@ -136,11 +171,6 @@ impl PollController {
         }
     }
 
-    /// How long until the next poll.
-    pub fn next_delay(&self) -> Duration {
-        self.next_delay
-    }
-
     /// How many consecutive polls have failed.
     pub fn failures(&self) -> u32 {
         self.failures
@@ -178,6 +208,10 @@ pub struct MonitorState {
     /// The polling cadence.
     pub controller: PollController,
     /// When the last poll succeeded.
+    ///
+    /// A failed poll leaves this where it was: the last success is the only
+    /// honest anchor for the countdowns, and clearing it would make a
+    /// failure look like fresh data.
     pub last_ok: Option<Instant>,
     /// The last error, if the last poll failed.
     pub last_error: Option<String>,
@@ -240,6 +274,18 @@ pub struct WidgetState {
     pub has_key: bool,
     /// Whether the widget is polling for usage.
     pub monitoring: bool,
+    /// The last error, if anything went wrong.
+    ///
+    /// The card shows this under the indicator, and the window title shows
+    /// the same text, so that the failure is visible even when the card is
+    /// hidden behind other windows.
+    pub error: Option<String>,
+    /// Where the API key in use came from: `"environment"`, `"config"` or
+    /// `"claude"`.
+    ///
+    /// The card names the source, so that the `MINIMAX_WIDGET_KEY`
+    /// environment variable does not silently override a key the user saved.
+    pub key_source: Option<String>,
 }
 
 /// The live state of the watched session.
@@ -248,12 +294,18 @@ pub struct WatchRuntime {
     pub state: WatchState,
     /// The id of the watched session.
     pub session_id: Option<String>,
-    /// The transcript of the watched session.
-    pub path: Option<PathBuf>,
     /// The tailer that follows the transcript.
     pub tailer: Option<Tailer>,
     /// The title of the watched session.
     pub title: Option<String>,
+    /// Whether the alarm is armed for this session.
+    ///
+    /// The trigger and the row are independent: the row may say that the
+    /// session ended while the trigger is still armed, and the trigger is
+    /// what decides whether a completion rings.
+    pub armed: bool,
+    /// How many consecutive polls have not found the transcript.
+    pub missing_polls: u32,
 }
 
 impl WatchRuntime {
@@ -262,16 +314,11 @@ impl WatchRuntime {
         Self {
             state: WatchState::NotWatched,
             session_id: None,
-            path: None,
             tailer: None,
             title: None,
+            armed: false,
+            missing_polls: 0,
         }
-    }
-}
-
-impl Default for WatchRuntime {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -279,6 +326,8 @@ impl Default for WatchRuntime {
 pub struct AppState {
     /// The API key, if one was found.
     pub key: Mutex<Option<String>>,
+    /// Where the API key in use came from.
+    pub key_source: Mutex<Option<key::Source>>,
     /// The persisted settings.
     pub settings: Mutex<Settings>,
     /// The last fetched quota.
@@ -289,6 +338,13 @@ pub struct AppState {
     pub watch: Mutex<WatchRuntime>,
     /// The alarm episode.
     pub alarm: Mutex<AlarmEpisode>,
+    /// The instant the app started, and the epoch milliseconds at that
+    /// moment.
+    ///
+    /// The countdown rows are compared against an absolute wall-clock
+    /// deadline while the rest of the app works with [`Instant`], so the two
+    /// have to be convertible into each other.
+    anchor: (Instant, i64),
 }
 
 impl AppState {
@@ -296,12 +352,13 @@ impl AppState {
     ///
     /// The key is passed in rather than resolved here so that tests never
     /// read the user's real Claude settings.
-    pub fn new(settings: Settings, key: Option<String>) -> AppState {
+    pub fn new(settings: Settings, resolution: key::Resolution) -> AppState {
         let mut controller = PollController::new();
         controller.set_enabled(settings.monitoring_enabled);
 
         AppState {
-            key: Mutex::new(key),
+            key: Mutex::new(resolution.key),
+            key_source: Mutex::new(resolution.source),
             settings: Mutex::new(settings),
             quota: Mutex::new(None),
             monitor: Mutex::new(MonitorState {
@@ -311,7 +368,38 @@ impl AppState {
             }),
             watch: Mutex::new(WatchRuntime::new()),
             alarm: Mutex::new(AlarmEpisode::new()),
+            anchor: (Instant::now(), epoch_ms_now()),
         }
+    }
+
+    /// Resolves the API key again and remembers it.
+    ///
+    /// The key is resolved per poll rather than once at startup, so that a
+    /// key changed in the Claude settings file, or in the environment, is
+    /// picked up without a restart. The source is resolved with it, so that
+    /// the card can name it.
+    pub fn resolve_key(&self) -> Option<String> {
+        let env_key = key::env_key();
+        let saved_key = self.settings.lock().unwrap().api_key.clone();
+        let resolution = key::resolve_all(
+            env_key.as_deref(),
+            saved_key.as_deref(),
+            &key::claude_settings_path(),
+        );
+
+        *self.key.lock().unwrap() = resolution.key.clone();
+        *self.key_source.lock().unwrap() = resolution.source;
+
+        resolution.key
+    }
+
+    /// The epoch milliseconds of the given instant.
+    ///
+    /// The instant may be before the anchor, in which case the difference
+    /// saturates at zero.
+    pub fn epoch_ms(&self, now: Instant) -> i64 {
+        let (anchor_instant, anchor_ms) = self.anchor;
+        anchor_ms + now.saturating_duration_since(anchor_instant).as_millis() as i64
     }
 
     /// Whether the watch is still armed on the given session.
@@ -321,9 +409,7 @@ impl AppState {
     /// already collected.
     pub fn watch_is_armed(&self, session_id: Option<&str>) -> bool {
         let watch = self.watch.lock().unwrap();
-        session_id.is_some()
-            && watch.state == WatchState::Watching
-            && watch.session_id.as_deref() == session_id
+        session_id.is_some() && watch.armed && watch.session_id.as_deref() == session_id
     }
 
     /// Fires the alarm for a turn that finished.
@@ -347,7 +433,7 @@ impl AppState {
             return false;
         }
 
-        let fired = alarm.fire(title, excerpt, now);
+        let fired = alarm.fire(title, excerpt);
         if fired {
             // The chime that the watch loop plays is this episode's first
             // chime, so the thirty second grid starts here rather than with
@@ -363,9 +449,13 @@ impl AppState {
     /// is taken, so that the commands never have to reason about the order
     /// the locks are held in.
     pub fn build_view(&self, now: Instant) -> WidgetState {
-        let (monitoring, last_ok) = {
+        let (monitoring, last_ok, error) = {
             let monitor = self.monitor.lock().unwrap();
-            (monitor.controller.is_enabled(), monitor.last_ok)
+            (
+                monitor.controller.is_enabled(),
+                monitor.last_ok,
+                monitor.last_error.clone(),
+            )
         };
 
         // The API reports the time until a window resets as of the last
@@ -375,24 +465,25 @@ impl AppState {
         let elapsed_ms = last_ok
             .map(|at| now.saturating_duration_since(at).as_millis() as i64)
             .unwrap_or(0);
+        let now_ms = self.epoch_ms(now);
 
         let (has_quota, interval, weekly) = {
             let quota = self.quota.lock().unwrap();
             let interval = age_row(
                 quota
                     .as_ref()
-                    .and_then(|q| row_from_window("5-hour", &q.interval)),
+                    .and_then(|q| row_from_window("5-hour", &q.interval, now_ms)),
                 elapsed_ms,
             );
             let weekly = age_row(
                 quota
                     .as_ref()
-                    .and_then(|q| row_from_window("weekly", &q.weekly)),
+                    .and_then(|q| row_from_window("weekly", &q.weekly, now_ms)),
                 elapsed_ms,
             );
             (quota.is_some(), interval, weekly)
         };
-        let indicator = compute_indicator(monitoring, has_quota, last_ok, now);
+        let indicator = compute_indicator(monitoring, has_quota, last_ok, error.is_some(), now);
 
         let (watch_state, short_id, title) = {
             let watch = self.watch.lock().unwrap();
@@ -413,7 +504,14 @@ impl AppState {
             )
         };
 
-        let has_key = self.key.lock().unwrap().is_some();
+        let (has_key, key_source) = {
+            let key = self.key.lock().unwrap();
+            let source = self.key_source.lock().unwrap();
+            (
+                key.is_some(),
+                source.map(|source| source.as_str().to_string()),
+            )
+        };
 
         WidgetState {
             indicator,
@@ -441,6 +539,8 @@ impl AppState {
             },
             has_key,
             monitoring,
+            error,
+            key_source,
         }
     }
 }
@@ -450,12 +550,14 @@ mod tests {
     use super::*;
 
     /// A window with the given status.
+    ///
+    /// The end time is far in the future, so the window is never over.
     fn window_with_status(status: i32) -> QuotaWindow {
         QuotaWindow {
             remaining_percent: 95,
             status,
             resets_in_ms: 13_807_397,
-            end_time_ms: 1_796_186_282_136,
+            end_time_ms: 4_102_444_800_000,
         }
     }
 
@@ -472,8 +574,8 @@ mod tests {
         let controller = PollController::new();
 
         assert!(controller.is_enabled());
-        assert_eq!(controller.next_delay(), POLL_INTERVAL);
         assert_eq!(controller.failures(), 0);
+        assert_eq!(BACKOFF_LADDER[0], POLL_INTERVAL);
     }
 
     #[test]
@@ -496,7 +598,7 @@ mod tests {
         controller.record_success();
 
         assert_eq!(controller.failures(), 0);
-        assert_eq!(controller.next_delay(), POLL_INTERVAL);
+        assert_eq!(controller.record_failure(), POLL_INTERVAL);
     }
 
     #[test]
@@ -507,7 +609,6 @@ mod tests {
         let delay = controller.record_failure();
 
         assert_eq!(delay, POLL_INTERVAL);
-        assert_eq!(controller.next_delay(), POLL_INTERVAL);
         assert_eq!(controller.failures(), 0);
     }
 
@@ -520,8 +621,10 @@ mod tests {
         controller.set_enabled(false);
         controller.set_enabled(true);
 
-        assert_eq!(controller.next_delay(), POLL_INTERVAL);
+        // The ladder starts over: the first failure after the pause waits
+        // the base interval again.
         assert_eq!(controller.failures(), 0);
+        assert_eq!(controller.record_failure(), POLL_INTERVAL);
     }
 
     #[test]
@@ -529,7 +632,7 @@ mod tests {
         let now = Instant::now();
 
         assert_eq!(
-            compute_indicator(false, true, Some(now), now),
+            compute_indicator(false, true, Some(now), false, now),
             Indicator::Paused
         );
     }
@@ -538,14 +641,20 @@ mod tests {
     fn indicator_is_no_data_without_a_quota() {
         let now = Instant::now();
 
-        assert_eq!(compute_indicator(true, false, None, now), Indicator::NoData);
+        assert_eq!(
+            compute_indicator(true, false, None, false, now),
+            Indicator::NoData
+        );
     }
 
     #[test]
     fn indicator_is_live_for_a_fresh_quota() {
         let now = Instant::now();
 
-        assert_eq!(compute_indicator(true, true, Some(now), now), Indicator::Live);
+        assert_eq!(
+            compute_indicator(true, true, Some(now), false, now),
+            Indicator::Live
+        );
     }
 
     #[test]
@@ -553,7 +662,7 @@ mod tests {
         let now = Instant::now();
 
         assert_eq!(
-            compute_indicator(true, true, Some(now - STALE_AFTER), now),
+            compute_indicator(true, true, Some(now - STALE_AFTER), false, now),
             Indicator::Stale
         );
     }
@@ -562,27 +671,60 @@ mod tests {
     fn indicator_is_stale_after_a_failure() {
         let now = Instant::now();
 
-        assert_eq!(compute_indicator(true, true, None, now), Indicator::Stale);
+        assert_eq!(
+            compute_indicator(true, true, None, false, now),
+            Indicator::Stale
+        );
+    }
+
+    #[test]
+    fn a_failed_poll_makes_the_indicator_stale_even_when_the_quota_is_fresh() {
+        let now = Instant::now();
+
+        assert_eq!(
+            compute_indicator(true, true, Some(now), true, now),
+            Indicator::Stale
+        );
     }
 
     #[test]
     fn not_applicable_window_is_hidden() {
-        assert!(row_from_window("5-hour", &window_with_status(3)).is_none());
+        assert!(row_from_window("5-hour", &window_with_status(3), 0).is_none());
     }
 
     #[test]
     fn exhausted_window_is_rendered_as_exhausted() {
-        let row = row_from_window("5-hour", &window_with_status(2)).expect("row should exist");
+        let row = row_from_window("5-hour", &window_with_status(2), 0).expect("row should exist");
 
         assert!(row.exhausted);
     }
 
     #[test]
     fn normal_window_carries_its_percentage() {
-        let row = row_from_window("weekly", &window_with(97, 1)).expect("row should exist");
+        let row = row_from_window("weekly", &window_with(97, 1), 0).expect("row should exist");
 
         assert_eq!(row.remaining_percent, 97);
         assert!(!row.exhausted);
+    }
+
+    #[test]
+    fn a_window_whose_end_time_has_passed_is_over() {
+        let mut window = window_with_status(1);
+        window.end_time_ms = 1_000;
+
+        let row = row_from_window("5-hour", &window, 2_000).expect("row should exist");
+
+        assert!(row.over);
+    }
+
+    #[test]
+    fn a_window_whose_end_time_is_still_ahead_is_not_over() {
+        let mut window = window_with_status(1);
+        window.end_time_ms = 2_000;
+
+        let row = row_from_window("5-hour", &window, 1_000).expect("row should exist");
+
+        assert!(!row.over);
     }
 
     /// A quota whose weekly window has the given status.
@@ -596,7 +738,13 @@ mod tests {
 
     /// An app state that never touches the user's real settings.
     fn app_with(settings: Settings, key: Option<&str>) -> AppState {
-        AppState::new(settings, key.map(str::to_string))
+        AppState::new(
+            settings,
+            key::Resolution {
+                key: key.map(str::to_string),
+                source: None,
+            },
+        )
     }
 
     #[test]
@@ -622,8 +770,10 @@ mod tests {
 
         let view = app.build_view(Instant::now());
 
-        assert!(view.interval.is_some());
-        assert!(view.weekly.is_some());
+        let interval = view.interval.as_ref().expect("the interval row should exist");
+        let weekly = view.weekly.as_ref().expect("the weekly row should exist");
+        assert_eq!(interval.label, "5-hour");
+        assert_eq!(weekly.label, "weekly");
         assert!(view.has_key);
     }
 
@@ -645,6 +795,7 @@ mod tests {
             let mut watch = app.watch.lock().unwrap();
             watch.session_id = Some("e7bf25f2-dc2b-494a-b1ce-329474f6c67a".to_string());
             watch.state = WatchState::Watching;
+            watch.armed = true;
         }
 
         let view = app.build_view(Instant::now());
@@ -663,7 +814,6 @@ mod tests {
         app.alarm.lock().unwrap().fire(
             Some("Fix the build".to_string()),
             "it compiles now".to_string(),
-            Instant::now(),
         );
 
         let view = app.build_view(Instant::now());
@@ -677,23 +827,73 @@ mod tests {
     }
 
     #[test]
+    fn no_alarm_is_shown_when_nothing_is_ringing() {
+        let app = app_with(Settings::default(), Some("sk-test"));
+
+        let view = app.build_view(Instant::now());
+
+        assert!(view.alarm.is_none());
+        assert_eq!(view.watch.state, WatchState::NotWatched);
+    }
+
+    #[test]
     fn watching_a_session_does_not_change_the_monitor() {
         let app = app_with(Settings::default(), Some("sk-test"));
         let before = {
             let monitor = app.monitor.lock().unwrap();
-            (monitor.controller.is_enabled(), monitor.controller.next_delay())
+            (monitor.controller.is_enabled(), monitor.controller.failures())
         };
 
         app.watch.lock().unwrap().session_id = Some("e7bf25f2".to_string());
 
         let after = {
             let monitor = app.monitor.lock().unwrap();
-            (monitor.controller.is_enabled(), monitor.controller.next_delay())
+            (monitor.controller.is_enabled(), monitor.controller.failures())
         };
 
         assert_eq!(before, after);
         assert!(after.0);
         assert!(app.build_view(Instant::now()).monitoring);
+
+        // The watch was really taken: the view names the session.
+        let view = app.build_view(Instant::now());
+        assert_eq!(view.watch.short_id.as_deref(), Some("e7bf25f2"));
+    }
+
+    /// The watch is armed for one session only.
+    ///
+    /// A completion of a different session must not ring the alarm, even
+    /// though the watch is armed.
+    #[test]
+    fn a_watch_is_not_armed_for_another_session() {
+        let app = app_with(Settings::default(), Some("sk-test"));
+        {
+            let mut watch = app.watch.lock().unwrap();
+            watch.session_id = Some("e7bf25f2".to_string());
+            watch.state = WatchState::Watching;
+            watch.armed = true;
+        }
+
+        assert!(app.watch_is_armed(Some("e7bf25f2")));
+        assert!(!app.watch_is_armed(Some("aaaaaaaa-dc2b-494a-b1ce-329474f6c67a")));
+        assert!(!app.watch_is_armed(None));
+    }
+
+    /// The view names where the key in use came from.
+    #[test]
+    fn the_view_names_the_source_of_the_key() {
+        let app = AppState::new(
+            Settings::default(),
+            key::Resolution {
+                key: Some("sk-cp-env".to_string()),
+                source: Some(key::Source::Environment),
+            },
+        );
+
+        let view = app.build_view(Instant::now());
+
+        assert_eq!(view.key_source.as_deref(), Some("environment"));
+        assert!(view.has_key);
     }
 
     #[test]
@@ -735,6 +935,7 @@ mod tests {
             let mut watch = app.watch.lock().unwrap();
             watch.session_id = Some("e7bf25f2".to_string());
             watch.state = WatchState::Watching;
+            watch.armed = true;
         }
 
         let fired = app.fire_alarm(
@@ -755,6 +956,7 @@ mod tests {
             let mut watch = app.watch.lock().unwrap();
             watch.session_id = Some("e7bf25f2".to_string());
             watch.state = WatchState::Watching;
+            watch.armed = true;
         }
 
         // The user stops watching while the completions are collected.
@@ -762,6 +964,7 @@ mod tests {
             let mut watch = app.watch.lock().unwrap();
             watch.session_id = None;
             watch.state = WatchState::NotWatched;
+            watch.armed = false;
         }
 
         let fired = app.fire_alarm(
@@ -773,6 +976,56 @@ mod tests {
 
         assert!(!fired);
         assert!(!app.alarm.lock().unwrap().is_ringing());
+    }
+
+    #[test]
+    fn a_completion_of_another_session_does_not_ring_the_alarm() {
+        let app = app_with(Settings::default(), Some("sk-test"));
+        {
+            let mut watch = app.watch.lock().unwrap();
+            watch.session_id = Some("e7bf25f2".to_string());
+            watch.state = WatchState::Watching;
+            watch.armed = true;
+        }
+
+        let fired = app.fire_alarm(
+            Some("aaaaaaaa-dc2b-494a-b1ce-329474f6c67a"),
+            Some("Fix the build".to_string()),
+            "it compiles now".to_string(),
+            Instant::now(),
+        );
+
+        assert!(!fired);
+        assert!(!app.alarm.lock().unwrap().is_ringing());
+    }
+
+    #[test]
+    fn a_watch_that_is_not_armed_does_not_ring_the_alarm() {
+        let app = app_with(Settings::default(), Some("sk-test"));
+        {
+            let mut watch = app.watch.lock().unwrap();
+            watch.session_id = Some("e7bf25f2".to_string());
+            watch.state = WatchState::Ended;
+            watch.armed = false;
+        }
+
+        assert!(!app.watch_is_armed(Some("e7bf25f2")));
+        assert!(!app.fire_alarm(
+            Some("e7bf25f2"),
+            Some("Fix the build".to_string()),
+            "it compiles now".to_string(),
+            Instant::now(),
+        ));
+    }
+
+    #[test]
+    fn the_last_error_is_shown_in_the_view() {
+        let app = app_with(Settings::default(), Some("sk-test"));
+        app.monitor.lock().unwrap().last_error = Some("key rejected".to_string());
+
+        let view = app.build_view(Instant::now());
+
+        assert_eq!(view.error.as_deref(), Some("key rejected"));
     }
 
     #[test]
