@@ -8,6 +8,7 @@
 pub mod key;
 pub mod quota;
 pub mod settings;
+pub mod state;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
