@@ -649,6 +649,16 @@ wallpapers and does not glow at night.
 | Click behaviour | clicking the card acknowledges a ringing alarm (§6) |
 | Position memory | persisted via `tauri-plugin-window-state` |
 
+**Acknowledgement is bound to `mousedown`, not `click`.** A modal window drag consumes the
+`mouseup`, so a `click` event never fires on a drag region; the implementation therefore
+acknowledges the alarm on `mousedown`. The accepted consequence (recorded at build time as
+ruling R46): **grabbing the card to move it also silences a ringing alarm.** Every
+alternative was considered and rejected — a frontend drag guard cannot work, because the
+modal drag swallows the page's `mousemove`/`mouseup` too, and a Rust-side guard fires too
+late or re-rings the chime. The practical impact is small, because acknowledging requires
+touching the card, and by then the notification has already been delivered by the chime, the
+toast and the pulsing alarm row.
+
 ### Autostart
 
 Enabled by **default**, managed at runtime by `tauri-plugin-autostart` — the tray
