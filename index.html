@@ -21,9 +21,27 @@
 
       <div id="rows"></div>
 
-      <div id="watch-row" class="watch-row"></div>
+      <div id="watch-row" class="watch-row">
+        <span id="watch-label" class="watch-label is-hidden"></span>
+        <span id="watch-session" class="watch-session is-hidden"></span>
+        <input
+          id="session-input"
+          class="session-input is-hidden"
+          type="text"
+          placeholder="session id"
+          autocomplete="off"
+          spellcheck="false"
+        />
+        <button id="watch-btn" class="watch-btn is-hidden" type="button">Watch</button>
+        <button id="watch-again-btn" class="watch-btn is-hidden" type="button">Watch again</button>
+        <button id="latest-btn" class="watch-btn is-hidden" type="button">Use latest</button>
+        <button id="unwatch-btn" class="watch-btn is-hidden" type="button" title="Stop watching">&times;</button>
+        <button id="stop-alarm-btn" class="watch-btn is-hidden" type="button">Stop</button>
+        <span id="watch-error" class="watch-error is-hidden"></span>
+      </div>
 
       <form id="setup" class="setup">
+        <span class="setup-hint">Enter your MiniMax Token Plan key (sk-cp-…)</span>
         <input id="key-input" type="password" placeholder="sk-cp-..." autocomplete="off" />
         <button id="save-key" type="submit">Save</button>
       </form>

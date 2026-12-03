@@ -179,13 +179,21 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
-/* ---------- watch row (filled in by a later task) ---------- */
+/* ---------- watch row ---------- */
+
+.is-hidden {
+  display: none;
+}
 
 .watch-row {
   flex: 0 0 auto;
   min-height: 0;
   font-size: 11px;
   color: #b6b6bd;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 
 .watch-row.alarming {
@@ -202,6 +210,73 @@ body {
   }
 }
 
+.watch-label {
+  flex: 0 0 auto;
+  font-weight: 600;
+  color: #f2f2f4;
+  white-space: nowrap;
+}
+
+.watch-session {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #8f8f98;
+}
+
+.watch-error {
+  flex: 1 0 100%;
+  color: #f85149;
+}
+
+.watch-btn {
+  flex: 0 0 auto;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.06);
+  color: #e8e8ea;
+  font-size: 11px;
+  font-family: inherit;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.watch-btn:hover {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+#stop-alarm-btn {
+  border-color: rgba(248, 81, 73, 0.45);
+  color: #f85149;
+}
+
+.session-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  box-sizing: border-box;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.06);
+  color: #e8e8ea;
+  font-size: 11px;
+  font-family: inherit;
+}
+
+.session-input::placeholder {
+  color: #6f6f78;
+}
+
+.session-input:focus {
+  outline: none;
+  border-color: rgba(63, 185, 80, 0.6);
+}
+
 /* ---------- setup ---------- */
 
 .setup {
@@ -209,6 +284,13 @@ body {
   flex: 0 0 auto;
   gap: 6px;
   align-items: center;
+  flex-wrap: wrap;
+}
+
+.setup-hint {
+  flex: 1 0 100%;
+  font-size: 10px;
+  color: #7c7c84;
 }
 
 #key-input {
