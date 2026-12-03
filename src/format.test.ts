@@ -25,3 +25,9 @@ test('formats exactly one day', () => {
 test('formats one minute below a day', () => {
   assert.equal(formatDuration(1440 * 60 * 1000 - 60 * 1000), '23h 59m')
 })
+test('formats exactly seven days', () => {
+  assert.equal(formatDuration(7 * 24 * 60 * 60 * 1000), '7d 0h')
+})
+test('formats one minute below the cap', () => {
+  assert.equal(formatDuration(7 * 24 * 60 * 60 * 1000 - 60 * 1000), '6d 23h')
+})
