@@ -35,6 +35,7 @@ const card = document.getElementById("card") as HTMLElement;
 const indicatorEl = document.getElementById("indicator") as HTMLElement;
 const indicatorLabel = document.getElementById("indicator-label") as HTMLElement;
 const monitorToggle = document.getElementById("monitor-toggle") as HTMLButtonElement;
+const hideWidgetBtn = document.getElementById("hide-widget") as HTMLButtonElement;
 const statusEl = document.getElementById("status") as HTMLElement;
 const keyNoteEl = document.getElementById("key-note") as HTMLElement;
 const rowsEl = document.getElementById("rows") as HTMLElement;
@@ -270,6 +271,14 @@ function applyState(state: WidgetState): void {
 monitorToggle.addEventListener("click", () => {
   const enabled = !(current?.monitoring ?? false);
   invoke<WidgetState>("set_monitoring", { enabled })
+    .then(applyState)
+    .catch(() => undefined);
+});
+
+// The hide button sends the card to the tray. The app keeps running there:
+// the tray brings the card back.
+hideWidgetBtn.addEventListener("click", () => {
+  invoke<WidgetState>("hide_widget")
     .then(applyState)
     .catch(() => undefined);
 });

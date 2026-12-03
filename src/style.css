@@ -84,7 +84,8 @@ body {
   background: #f85149;
 }
 
-#monitor-toggle {
+/* The buttons of the header: the pause button and the hide button. */
+.icon-button {
   width: 22px;
   height: 22px;
   flex: 0 0 auto;
@@ -98,8 +99,13 @@ body {
   cursor: pointer;
 }
 
-#monitor-toggle:hover {
+.icon-button:hover {
   background: rgba(255, 255, 255, 0.12);
+}
+
+/* The hide button is a quiet one: it does nothing but move the card away. */
+#hide-widget {
+  color: #a0a0a8;
 }
 
 /* ---------- status ---------- */

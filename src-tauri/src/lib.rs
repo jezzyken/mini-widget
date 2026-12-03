@@ -22,8 +22,9 @@ pub mod tray;
 #[cfg(test)]
 pub mod test_support;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, WebviewUrl, WebviewWindow,
@@ -65,6 +66,22 @@ const WINDOW_DECORATIONS: bool = false;
 /// The gap between the widget and the edge of the work area, in logical
 /// pixels.
 const WINDOW_INSET: f64 = 24.0;
+
+/// The time at which the widget was last popped up for an alarm, in
+/// milliseconds since the Unix epoch, or zero when it was not.
+///
+/// Showing the widget focuses it, and focusing the widget acknowledges the
+/// alarm — which would clear the very alarm the widget was popped up for.
+/// The time makes the focus that comes with the pop-up the one exception.
+static ALARM_POPUP_AT: AtomicU64 = AtomicU64::new(0);
+
+/// How long a pop-up is remembered, in milliseconds.
+///
+/// The focus that comes with a pop-up arrives within a moment of it. The
+/// window is kept so that a focus that arrives late is still recognised as
+/// the pop-up's, but a focus the user brings much later is their own, and
+/// acknowledges the alarm as any other focus does.
+const ALARM_POPUP_WINDOW_MS: u64 = 10_000;
 
 /// Emits the widget state to the frontend.
 fn emit_view(app: &AppHandle, view: &WidgetState) {
@@ -128,18 +145,112 @@ pub(crate) fn show_widget(app: &AppHandle) {
     acknowledge_alarm(app);
 }
 
+/// Hides the widget, leaving the app running in the tray.
+///
+/// Nothing else changes: the monitoring, the watch and the alarm are left
+/// exactly as they were.
+fn hide_window(app: &AppHandle) {
+    let Some(window) = app.get_webview_window(WINDOW_LABEL) else {
+        return;
+    };
+
+    if let Err(error) = window.hide() {
+        diagnostics::log(&format!("could not hide the widget: {error}"));
+    }
+}
+
+/// Shows a hidden widget for an alarm that has just started ringing.
+///
+/// The alarm is shown on the card, so a card that is hidden is of no use to
+/// the user: it is popped up instead. The alarm is not acknowledged — it is
+/// still ringing, and the user stops it.
+fn reveal_widget(app: &AppHandle) {
+    let Some(window) = app.get_webview_window(WINDOW_LABEL) else {
+        return;
+    };
+
+    if window.is_visible().unwrap_or(false) {
+        return;
+    }
+
+    // The focus that comes with the pop-up must not acknowledge the alarm.
+    ALARM_POPUP_AT.store(unix_millis(), Ordering::SeqCst);
+
+    // The pop-up is done on the main thread, because the order of the two
+    // steps matters there: showing a window rewrites its window styles,
+    // which puts the taskbar style back, and the tool window style has to
+    // be put back after that. From another thread the showing is only
+    // queued, and the two steps could land the wrong way round.
+    let shown = window.clone();
+    let _ = window.run_on_main_thread(move || {
+        let _ = shown.show();
+        let _ = shown.unminimize();
+        let _ = shown.set_focus();
+        hide_from_taskbar(&shown);
+    });
+}
+
+/// Whether the focus that has just arrived is the one that came with the
+/// pop-up of a hidden widget.
+///
+/// A pop-up that is remembered is consumed by the focus it brought, so that
+/// a later focus of the user's own is not mistaken for it.
+fn is_alarm_popup() -> bool {
+    let at = ALARM_POPUP_AT.load(Ordering::SeqCst);
+
+    if !is_alarm_popup_at(unix_millis(), at) {
+        return false;
+    }
+
+    ALARM_POPUP_AT.store(0, Ordering::SeqCst);
+    true
+}
+
+/// Whether a focus that arrives at `now` is the one that came with a pop-up
+/// that happened at `at`.
+///
+/// A pop-up that never happened is not a pop-up, and one that happened long
+/// ago is not the focus that is arriving now.
+fn is_alarm_popup_at(now: u64, at: u64) -> bool {
+    at != 0 && now.saturating_sub(at) < ALARM_POPUP_WINDOW_MS
+}
+
+/// The current time in milliseconds since the Unix epoch.
+fn unix_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// Watches the widget's window events.
 ///
 /// The alarm is acknowledged when the widget takes the focus: the alarm is
 /// shown on the card, so looking at the widget is an acknowledgement of it.
-fn acknowledge_on_focus(window: &WebviewWindow) {
+/// The one exception is the focus that comes with the pop-up of a hidden
+/// widget, which is the alarm's own doing.
+///
+/// A request to close the widget hides it instead: the app lives in the
+/// tray, and the tray is what quits it.
+fn watch_window_events(window: &WebviewWindow) {
     let app = window.app_handle().clone();
 
-    window.on_window_event(move |event| {
-        if let WindowEvent::Focused(true) = event {
+    window.on_window_event(move |event| match event {
+        WindowEvent::Focused(true) => {
+            if is_alarm_popup() {
+                // The focus came with the pop-up of the alarm itself.
+                return;
+            }
+
             acknowledge_alarm(&app);
             publish(&app);
         }
+        WindowEvent::CloseRequested { api, .. } => {
+            api.prevent_close();
+            hide_window(&app);
+            publish(&app);
+        }
+        _ => {}
     });
 }
 
@@ -356,6 +467,24 @@ fn spawn_watch_loop(app: AppHandle) {
                                     completions.push((watch.title.clone(), completion.excerpt));
                                     changed = true;
                                 }
+
+                                // A background agent that has finished is
+                                // queued in the same transcript, and it is
+                                // finished work just as a turn of the
+                                // session itself is.
+                                if let Some(agent) = session::agent_notification_from_line(line) {
+                                    // The agent's description is what the
+                                    // card shows as the name of the session
+                                    // that is ringing.
+                                    let title = session::agent_description(&agent.summary)
+                                        .map(str::to_owned);
+                                    let excerpt = session::excerpt_of(&format!(
+                                        "{} ({})",
+                                        agent.summary, agent.status
+                                    ));
+                                    completions.push((title, excerpt));
+                                    changed = true;
+                                }
                             }
                         }
                     }
@@ -384,6 +513,11 @@ fn spawn_watch_loop(app: AppHandle) {
             }
 
             if let Some(excerpt) = new_episode {
+                // A hidden widget is of no use to the user: the alarm is
+                // shown on the card, so the card is popped up. This happens
+                // only when the episode starts, and not on every chime.
+                reveal_widget(&app);
+
                 if let Err(error) = alarm::play_chime(&alarm::chime_path()) {
                     diagnostics::log(&format!("the chime could not be played: {error}"));
                 }
@@ -478,6 +612,17 @@ fn save_key(app: AppHandle, key: String) -> Result<WidgetState, String> {
 #[tauri::command]
 fn set_monitoring(app: AppHandle, enabled: bool) -> Result<WidgetState, String> {
     tray::apply_monitoring(&app, enabled);
+
+    Ok(publish(&app))
+}
+
+/// Hides the widget, leaving the app in the tray.
+///
+/// Nothing else changes: the monitoring, the watch and the alarm are left
+/// exactly as they were, and the app keeps running.
+#[tauri::command]
+fn hide_widget(app: AppHandle) -> Result<WidgetState, String> {
+    hide_window(&app);
 
     Ok(publish(&app))
 }
@@ -701,7 +846,20 @@ pub fn run() {
             // The widget's window is created here, so that it can be
             // transparent, frameless and without a taskbar button.
             let window = create_window(&*app)?;
-            acknowledge_on_focus(&window);
+            watch_window_events(&window);
+
+            // The window-state plugin restores the visibility the window
+            // had when the app last quit, and it does so on the main thread
+            // after this setup has run. A widget that was hidden to the
+            // tray would then come back with no card at all, so the window
+            // is shown here, and again once the plugin has had its say.
+            let _ = window.show();
+            let shown_again = window.clone();
+            let _ = app.run_on_main_thread(move || {
+                let _ = shown_again.show();
+                hide_from_taskbar(&shown_again);
+            });
+
             diagnostics::log(&format!(
                 "the widget's window is ready: visible={:?} position={:?} size={:?}",
                 window.is_visible(),
@@ -751,6 +909,7 @@ pub fn run() {
             get_state,
             save_key,
             set_monitoring,
+            hide_widget,
             watch_session,
             unwatch_session,
             ack_alarm,
@@ -763,7 +922,17 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{WINDOW_DECORATIONS, WINDOW_HEIGHT, WINDOW_LABEL, WINDOW_WIDTH};
+    use super::{
+        is_alarm_popup_at, ALARM_POPUP_WINDOW_MS, WINDOW_DECORATIONS, WINDOW_HEIGHT, WINDOW_LABEL,
+        WINDOW_WIDTH,
+    };
+
+    /// The path of the frontend, relative to the crate.
+    fn frontend_path(name: &str) -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join(name)
+    }
 
     /// Guards the configuration the later tasks build on: the widget's bundle
     /// identifier and its window geometry must not drift silently.
@@ -799,5 +968,59 @@ mod tests {
         assert_eq!(WINDOW_HEIGHT, 224.0);
         assert!(!WINDOW_DECORATIONS, "the widget is frameless");
         assert_eq!(WINDOW_LABEL, "main");
+    }
+
+    /// The card carries a button that sends it to the tray.
+    #[test]
+    fn the_card_carries_a_hide_button() {
+        let path = frontend_path("index.html");
+        let raw = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+
+        assert!(
+            raw.contains("id=\"hide-widget\""),
+            "the card should have a hide button"
+        );
+        assert!(
+            raw.contains("title=\"Hide to tray\""),
+            "the hide button should say what it does"
+        );
+    }
+
+    /// The hide button calls the command that hides the window.
+    ///
+    /// The button and the command are on either side of a boundary the
+    /// compiler cannot see, so the link between them is checked here.
+    #[test]
+    fn the_hide_button_calls_the_hide_command() {
+        let path = frontend_path("src/main.ts");
+        let raw = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+
+        assert!(
+            raw.contains("invoke<WidgetState>(\"hide_widget\")"),
+            "the hide button should call the hide command"
+        );
+    }
+
+    /// The focus that comes with the pop-up of a hidden widget is the
+    /// pop-up's own, and does not acknowledge the alarm.
+    #[test]
+    fn the_focus_of_a_pop_up_is_the_pop_ups_own() {
+        assert!(is_alarm_popup_at(1_000, 1_000));
+        assert!(is_alarm_popup_at(1_000 + ALARM_POPUP_WINDOW_MS - 1, 1_000));
+    }
+
+    /// A focus that arrives long after the pop-up is the user's own, and
+    /// acknowledges the alarm as any other focus does.
+    #[test]
+    fn a_focus_that_arrives_late_is_not_the_pop_ups() {
+        assert!(!is_alarm_popup_at(1_000 + ALARM_POPUP_WINDOW_MS, 1_000));
+    }
+
+    /// A widget that was never popped up has no pop-up focus to recognise.
+    #[test]
+    fn there_is_no_pop_up_without_a_pop_up() {
+        assert!(!is_alarm_popup_at(1_000, 0));
     }
 }
