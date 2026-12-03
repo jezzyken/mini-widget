@@ -1,9 +1,14 @@
 //! MiniMax Usage Widget — application entry point.
 //!
-//! The scaffold build: the Tauri app starts, the widget window is created
-//! from `tauri.conf.json`, and the opener plugin is registered so the
-//! `opener:default` capability is backed by a live plugin. The widget's own
-//! state, commands and background loops are added in later tasks.
+//! The app is a small floating widget that shows the remaining MiniMax token
+//! plan and follows a Claude session. This module wires the pieces together:
+//! the plugins, the eight commands the frontend calls, and the three
+//! background loops (polling, transcript watching and the alarm) that keep
+//! the widget state fresh.
+//!
+//! The app emits exactly one event, `"widget-state"`, whose payload is a
+//! [`state::WidgetState`]. Every command emits it as well as returning it, so
+//! the frontend never has to merge partial updates.
 
 pub mod alarm;
 pub mod key;
@@ -12,10 +17,464 @@ pub mod session;
 pub mod settings;
 pub mod state;
 
+use std::time::{Duration, Instant};
+
+use tauri::{AppHandle, Emitter, Manager};
+
+use crate::settings::Settings;
+use crate::state::{AppState, WatchState, WidgetState};
+
+/// Emits the widget state to the frontend.
+fn emit_view(app: &AppHandle, view: &WidgetState) {
+    if let Err(error) = app.emit("widget-state", view) {
+        eprintln!("widget: could not emit the widget state: {error}");
+    }
+}
+
+/// Builds the current view and pushes it to the frontend.
+///
+/// Every command ends with this, so that the frontend always learns about a
+/// change without having to ask for it.
+fn publish(app: &AppHandle) -> WidgetState {
+    let view = app.state::<AppState>().build_view(Instant::now());
+    emit_view(app, &view);
+    view
+}
+
+/// Starts watching a session.
+///
+/// The transcript is resolved first: when it cannot be found the existing
+/// watch is left exactly as it was. The tailer arms at the end of the
+/// transcript, so the turns that finished before the watch started are never
+/// replayed.
+fn start_watch(state: &AppState, session_id: &str) -> Result<(), String> {
+    let id = session_id.trim();
+    if id.is_empty() {
+        return Err("no session id given".to_string());
+    }
+
+    let path = session::resolve_session(&session::projects_root(), id)?;
+    let title = session::read_title(&path);
+
+    {
+        let mut watch = state.watch.lock().unwrap();
+        watch.session_id = Some(id.to_string());
+        watch.path = Some(path.clone());
+        watch.tailer = Some(session::Tailer::new(path));
+        watch.title = title;
+        watch.state = WatchState::Watching;
+    }
+
+    {
+        let mut settings = state.settings.lock().unwrap();
+        settings.watched_session_id = Some(id.to_string());
+        if let Err(error) = settings.save() {
+            eprintln!("widget: could not save the settings: {error}");
+        }
+    }
+
+    Ok(())
+}
+
+/// Polls the MiniMax quota.
+fn spawn_poll_loop(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        // The interval is created once, which anchors the ticks to the moment
+        // the app started.
+        let mut ticker = tokio::time::interval(crate::state::POLL_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        // When a poll fails, no further poll happens before this deadline.
+        let mut backoff_until: Option<Instant> = None;
+
+        loop {
+            ticker.tick().await;
+
+            let state = app.state::<AppState>();
+            let now = Instant::now();
+
+            let enabled = state.monitor.lock().unwrap().controller.is_enabled();
+            if !enabled {
+                // Paused: no request, and the backoff ladder is left alone.
+                continue;
+            }
+
+            // The ladder was reset — the user turned the monitoring back on,
+            // or a refresh succeeded — so a pending backoff no longer
+            // applies.
+            if state.monitor.lock().unwrap().controller.failures() == 0 {
+                backoff_until = None;
+            }
+
+            if let Some(deadline) = backoff_until && now < deadline {
+                continue;
+            }
+
+            let key = state.key.lock().unwrap().clone();
+            let Some(key) = key else {
+                // No key: tell the frontend, but do not count a failure.
+                emit_view(&app, &state.build_view(now));
+                continue;
+            };
+
+            match quota::fetch(&key).await {
+                Ok(quota) => {
+                    *state.quota.lock().unwrap() = Some(quota);
+                    {
+                        let mut monitor = state.monitor.lock().unwrap();
+                        monitor.last_ok = Some(now);
+                        monitor.last_error = None;
+                        monitor.controller.record_success();
+                    }
+                    backoff_until = None;
+                    emit_view(&app, &state.build_view(now));
+                }
+                Err(error) => {
+                    {
+                        let mut monitor = state.monitor.lock().unwrap();
+                        monitor.last_error = Some(error);
+                        // A failed poll means the value on screen is no longer
+                        // live, even if the last good poll was recent.
+                        monitor.last_ok = None;
+                        monitor.controller.record_failure();
+                    }
+                    let delay = state.monitor.lock().unwrap().controller.next_delay();
+                    backoff_until = Some(now + delay);
+                    emit_view(&app, &state.build_view(now));
+                }
+            }
+        }
+    });
+}
+
+/// Follows the watched transcript and fires the alarm when a turn finishes.
+fn spawn_watch_loop(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(2));
+
+        loop {
+            ticker.tick().await;
+
+            let state = app.state::<AppState>();
+            let now = Instant::now();
+
+            // Nothing is being watched: the runtime is left alone entirely.
+            if state.watch.lock().unwrap().tailer.is_none() {
+                continue;
+            }
+
+            // The runtime owns the tailer, which is neither `Clone` nor
+            // `Debug`, so the whole struct is moved out of the mutex for the
+            // duration of the tick and put back afterwards.
+            let mut runtime = {
+                let mut watch = state.watch.lock().unwrap();
+                std::mem::take(&mut *watch)
+            };
+
+            let mut changed = false;
+            let mut new_episode: Option<String> = None;
+
+            if let Some(tailer) = runtime.tailer.as_mut() {
+                let result = tailer.poll();
+
+                if result.missing {
+                    if runtime.state != WatchState::Ended {
+                        runtime.state = WatchState::Ended;
+                        changed = true;
+                    }
+                } else if !result.reset {
+                    // `reset` marks the lines of a poll as history: they are
+                    // ignored for this poll only, and the next poll is
+                    // processed normally.
+                    for line in &result.lines {
+                        if let Some(title) = session::title_from_line(line) {
+                            runtime.title = Some(title);
+                            changed = true;
+                        }
+
+                        if let Some(completion) = session::completion_from_line(line) {
+                            let title = runtime.title.clone();
+                            let excerpt = completion.excerpt;
+                            let fired = {
+                                let mut alarm = state.alarm.lock().unwrap();
+                                let fired = alarm.fire(title, excerpt.clone(), now);
+                                if fired {
+                                    // The chime played below is this
+                                    // episode's first chime, so the thirty
+                                    // second grid starts here rather than
+                                    // with the alarm loop's next tick.
+                                    alarm.mark_chimed(now);
+                                }
+                                fired
+                            };
+                            changed = true;
+                            if fired {
+                                new_episode = Some(excerpt);
+                            }
+                        }
+                    }
+                }
+            }
+
+            {
+                let mut watch = state.watch.lock().unwrap();
+                *watch = runtime;
+            }
+
+            if let Some(excerpt) = new_episode {
+                let _ = alarm::play_chime(&alarm::chime_path());
+                let _ = alarm::show_toast("Claude session finished", &excerpt);
+            }
+
+            if changed {
+                emit_view(&app, &state.build_view(now));
+            }
+        }
+    });
+}
+
+/// Repeats the alarm chime while an episode is ringing.
+fn spawn_alarm_loop(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(1));
+
+        loop {
+            ticker.tick().await;
+
+            let state = app.state::<AppState>();
+            let now = Instant::now();
+
+            let due = {
+                let mut alarm = state.alarm.lock().unwrap();
+                if alarm.due(now) {
+                    alarm.mark_chimed(now);
+                    true
+                } else {
+                    false
+                }
+            };
+
+            if due {
+                // A failure to play is not fatal: the alarm still shows on
+                // the card.
+                let _ = alarm::play_chime(&alarm::chime_path());
+            }
+        }
+    });
+}
+
+/// Returns the current state of the widget.
+#[tauri::command]
+fn get_state(app: AppHandle) -> WidgetState {
+    publish(&app)
+}
+
+/// Stores the MiniMax API key.
+///
+/// Saving a key does not turn the monitoring on: the user decides that.
+#[tauri::command]
+fn save_key(app: AppHandle, key: String) -> Result<WidgetState, String> {
+    let trimmed = key.trim();
+    let stored = if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    };
+
+    {
+        let state = app.state::<AppState>();
+        let mut settings = state.settings.lock().unwrap();
+        let previous = settings.api_key.clone();
+        settings.api_key = stored.clone();
+        if let Err(error) = settings.save() {
+            // The key was not written, so it is not taken into use either.
+            settings.api_key = previous;
+            return Err(error);
+        }
+    }
+
+    {
+        let state = app.state::<AppState>();
+        *state.key.lock().unwrap() = stored;
+    }
+
+    Ok(publish(&app))
+}
+
+/// Turns the polling on or off.
+#[tauri::command]
+fn set_monitoring(app: AppHandle, enabled: bool) -> WidgetState {
+    {
+        let state = app.state::<AppState>();
+        let mut monitor = state.monitor.lock().unwrap();
+        monitor.controller.set_enabled(enabled);
+    }
+
+    {
+        let state = app.state::<AppState>();
+        let mut settings = state.settings.lock().unwrap();
+        settings.monitoring_enabled = enabled;
+        if let Err(error) = settings.save() {
+            eprintln!("widget: could not save the settings: {error}");
+        }
+    }
+
+    publish(&app)
+}
+
+/// Starts watching a Claude session.
+#[tauri::command]
+fn watch_session(app: AppHandle, session_id: String) -> Result<WidgetState, String> {
+    {
+        let state = app.state::<AppState>();
+        start_watch(&state, &session_id)?;
+    }
+
+    Ok(publish(&app))
+}
+
+/// Stops watching a session and acknowledges the alarm.
+#[tauri::command]
+fn unwatch_session(app: AppHandle) -> WidgetState {
+    {
+        let state = app.state::<AppState>();
+        let mut watch = state.watch.lock().unwrap();
+        watch.session_id = None;
+        watch.path = None;
+        watch.tailer = None;
+        watch.title = None;
+        watch.state = WatchState::NotWatched;
+    }
+
+    {
+        let state = app.state::<AppState>();
+        state.alarm.lock().unwrap().acknowledge();
+    }
+
+    {
+        let state = app.state::<AppState>();
+        let mut settings = state.settings.lock().unwrap();
+        settings.watched_session_id = None;
+        if let Err(error) = settings.save() {
+            eprintln!("widget: could not save the settings: {error}");
+        }
+    }
+
+    publish(&app)
+}
+
+/// Acknowledges the alarm.
+#[tauri::command]
+fn ack_alarm(app: AppHandle) -> WidgetState {
+    {
+        let state = app.state::<AppState>();
+        state.alarm.lock().unwrap().acknowledge();
+    }
+
+    publish(&app)
+}
+
+/// The id of the most recent Claude session.
+#[tauri::command]
+fn latest_session_id(app: AppHandle) -> Option<String> {
+    let _ = app;
+    session::latest_session_id(&session::projects_root())
+}
+
+/// Fetches the quota once, right now.
+///
+/// The monitoring flag is left alone: a manual refresh while the widget is
+/// paused does not turn the polling on.
+#[tauri::command]
+async fn refresh_now(app: AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>();
+
+    let key = state
+        .key
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or_else(|| "no MiniMax API key is configured".to_string())?;
+
+    let quota = quota::fetch(&key).await?;
+
+    let now = Instant::now();
+    {
+        *state.quota.lock().unwrap() = Some(quota);
+    }
+    {
+        let mut monitor = state.monitor.lock().unwrap();
+        monitor.last_ok = Some(now);
+        monitor.last_error = None;
+        monitor.controller.record_success();
+    }
+
+    emit_view(&app, &state.build_view(now));
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_window_state::Builder::default().build())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ))
+        .manage(AppState::new(Settings::load(), key::resolve_default()))
+        .setup(|app| {
+            // The chime file is written once, at startup: the alarm plays
+            // it when a turn finishes.
+            if let Err(error) = alarm::write_chime(&alarm::chime_path()) {
+                eprintln!("widget: could not write the chime file: {error}");
+            }
+
+            // Branding the toast as the widget rather than as the shell.
+            if let Err(error) = alarm::ensure_app_id() {
+                eprintln!("widget: could not brand the toast: {error}");
+            }
+
+            // A watch restored from the settings goes through the same path
+            // as a manual one, so its tailer arms at the end of the
+            // transcript too.
+            {
+                let state = app.state::<AppState>();
+                let watched = state.settings.lock().unwrap().watched_session_id.clone();
+                if let Some(id) = watched
+                    && let Err(error) = start_watch(&state, &id)
+                {
+                    eprintln!("widget: could not restore the watched session: {error}");
+                }
+            }
+
+            let handle = app.handle().clone();
+            spawn_poll_loop(handle.clone());
+            spawn_watch_loop(handle.clone());
+            spawn_alarm_loop(handle);
+
+            let view = app.state::<AppState>().build_view(Instant::now());
+            emit_view(app.handle(), &view);
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_state,
+            save_key,
+            set_monitoring,
+            watch_session,
+            unwatch_session,
+            ack_alarm,
+            latest_session_id,
+            refresh_now
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
