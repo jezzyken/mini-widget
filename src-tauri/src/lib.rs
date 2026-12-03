@@ -15,8 +15,27 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
+    /// Guards the configuration the later tasks build on: the widget's bundle
+    /// identifier and its window geometry must not drift silently.
+    ///
+    /// The config is read straight from `tauri.conf.json` rather than through
+    /// `tauri::generate_context!()` because the macro requires `dist/` to exist
+    /// at compile time and `dist/` is gitignored, so `cargo test` would fail on
+    /// a clean checkout.
     #[test]
     fn scaffold_builds() {
-        assert!(true);
+        let config_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tauri.conf.json");
+        let raw = std::fs::read_to_string(&config_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", config_path.display()));
+
+        let conf: serde_json::Value =
+            serde_json::from_str(&raw).expect("tauri.conf.json is not valid JSON");
+
+        assert_eq!(conf["identifier"], "com.minimaxusage.widget");
+
+        let window = &conf["app"]["windows"][0];
+        assert_eq!(window["width"], 300);
+        assert_eq!(window["height"], 224);
+        assert_eq!(window["decorations"], false);
     }
 }
