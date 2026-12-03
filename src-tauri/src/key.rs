@@ -189,6 +189,47 @@ mod tests {
         assert!(key.is_none());
     }
 
+    /// A non-string value sitting next to the token inside `env` must not
+    /// cost us the token.
+    ///
+    /// This is the case that tells the two possible implementations apart. If
+    /// the file were deserialized into a typed struct (for example
+    /// `env: HashMap<String, String>` or `env: Env { ANTHROPIC_AUTH_TOKEN:
+    /// String }`), the `123` would make deserialization fail and the whole
+    /// file — and with it the token — would be lost. Parsing into
+    /// `serde_json::Value` simply never looks at the neighbouring value, so
+    /// the token survives.
+    #[test]
+    fn non_string_sibling_in_env_does_not_poison_the_token() {
+        let claude = claude_settings_with(
+            "non_string_sibling_in_env_does_not_poison_the_token",
+            r#"{"env":{"ANTHROPIC_AUTH_TOKEN":"sk-cp-claude","OTHER":123}}"#,
+        );
+
+        let key = resolve(None, &config_without_key(), &claude);
+
+        assert_eq!(key.as_deref(), Some("sk-cp-claude"));
+    }
+
+    /// The same property for a non-string value next to `env` at the top
+    /// level of the file.
+    ///
+    /// This case is weaker than the one above — serde ignores unknown fields
+    /// by default, so a typed struct would also pass it — but it pins the
+    /// documented behaviour that a bad value elsewhere in the file never
+    /// costs us the key.
+    #[test]
+    fn non_string_sibling_beside_env_does_not_poison_the_token() {
+        let claude = claude_settings_with(
+            "non_string_sibling_beside_env_does_not_poison_the_token",
+            r#"{"env":{"ANTHROPIC_AUTH_TOKEN":"sk-cp-claude"},"other":123}"#,
+        );
+
+        let key = resolve(None, &config_without_key(), &claude);
+
+        assert_eq!(key.as_deref(), Some("sk-cp-claude"));
+    }
+
     #[test]
     fn empty_env_key_is_skipped() {
         let claude = claude_settings_with(
