@@ -120,15 +120,18 @@ pub(crate) fn show_widget(app: &AppHandle) {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
+        // Showing the window changes its window flags, and that puts the
+        // taskbar style back.
+        hide_from_taskbar(&window);
     }
 
     acknowledge_alarm(app);
 }
 
-/// Acknowledges the alarm when the widget takes the focus.
+/// Watches the widget's window events.
 ///
-/// The alarm is shown on the card, so looking at the widget is an
-/// acknowledgement of it.
+/// The alarm is acknowledged when the widget takes the focus: the alarm is
+/// shown on the card, so looking at the widget is an acknowledgement of it.
 fn acknowledge_on_focus(window: &WebviewWindow) {
     let app = window.app_handle().clone();
 
@@ -699,6 +702,12 @@ pub fn run() {
             // transparent, frameless and without a taskbar button.
             let window = create_window(&*app)?;
             acknowledge_on_focus(&window);
+            diagnostics::log(&format!(
+                "the widget's window is ready: visible={:?} position={:?} size={:?}",
+                window.is_visible(),
+                window.outer_position(),
+                window.outer_size()
+            ));
 
             // The chime file is written once, at startup: the alarm plays
             // it when a turn finishes.
