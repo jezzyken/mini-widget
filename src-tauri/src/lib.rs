@@ -26,7 +26,10 @@ use std::time::{Duration, Instant};
 
 use tauri::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, WebviewWindow, WindowEvent, Wry};
+use tauri::{
+    AppHandle, Emitter, Manager, PhysicalPosition, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder, WindowEvent, Wry,
+};
 use tauri_plugin_autostart::ManagerExt as AutostartExt;
 use tauri_plugin_opener::OpenerExt;
 
@@ -58,6 +61,19 @@ const WINDOW_LABEL: &str = "main";
 
 /// The title the widget's window carries while nothing is wrong.
 const WINDOW_TITLE: &str = "MiniMax Usage";
+
+/// The width of the widget's window, in logical pixels.
+const WINDOW_WIDTH: f64 = 300.0;
+
+/// The height of the widget's window, in logical pixels.
+const WINDOW_HEIGHT: f64 = 224.0;
+
+/// Whether the widget's window has decorations: it is frameless.
+const WINDOW_DECORATIONS: bool = false;
+
+/// The gap between the widget and the edge of the work area, in logical
+/// pixels.
+const WINDOW_INSET: f64 = 24.0;
 
 /// The live handles of the tray menu.
 ///
@@ -812,6 +828,75 @@ async fn refresh_quota(app: AppHandle) -> Result<WidgetState, String> {
     }
 }
 
+/// Creates the widget's window and places it on the screen.
+///
+/// The window is created here rather than by the configuration, because
+/// transparency can only be chosen when a window is created: the
+/// configuration's window did not come out transparent.
+fn create_window(app: &tauri::App) -> tauri::Result<WebviewWindow> {
+    let window = WebviewWindowBuilder::new(
+        app,
+        WINDOW_LABEL,
+        WebviewUrl::App("index.html".into()),
+    )
+    .title(WINDOW_TITLE)
+    .inner_size(WINDOW_WIDTH, WINDOW_HEIGHT)
+    .decorations(WINDOW_DECORATIONS)
+    .transparent(true)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(false)
+    .shadow(false)
+    .visible(true)
+    .build()?;
+
+    // The widget is only placed while the user has not dragged it yet: the
+    // window-state plugin restores the position it saved on later launches.
+    if !has_saved_window_state(app) {
+        place_window_top_right(&window);
+    }
+
+    Ok(window)
+}
+
+/// Whether the widget has a saved window position.
+fn has_saved_window_state(app: &tauri::App) -> bool {
+    let Ok(config_dir) = app.path().app_config_dir() else {
+        return false;
+    };
+
+    config_dir
+        .join(tauri_plugin_window_state::DEFAULT_FILENAME)
+        .exists()
+}
+
+/// Places the widget at the top right of the primary work area.
+///
+/// The position is physical, so that it is right on a scaled display: the
+/// window's own size and the monitor's scale factor are both in physical
+/// pixels.
+fn place_window_top_right(window: &WebviewWindow) {
+    let Ok(Some(monitor)) = window.primary_monitor() else {
+        diagnostics::log("no primary monitor: the widget was not placed");
+        return;
+    };
+
+    let Ok(size) = window.inner_size() else {
+        diagnostics::log("the widget's size is unknown: it was not placed");
+        return;
+    };
+
+    let work_area = monitor.work_area();
+    let inset = (WINDOW_INSET * monitor.scale_factor()).round() as i32;
+
+    let x = work_area.position.x + work_area.size.width as i32 - size.width as i32 - inset;
+    let y = work_area.position.y + inset;
+
+    if let Err(error) = window.set_position(PhysicalPosition::new(x, y)) {
+        diagnostics::log(&format!("could not place the widget: {error}"));
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // The settings are read once here: the key is resolved from them, and
@@ -838,11 +923,10 @@ pub fn run() {
         ))
         .manage(AppState::new(settings, resolution))
         .setup(|app| {
-            // The window comes from the configuration; the alarm is
-            // acknowledged when the widget takes the focus.
-            if let Some(window) = app.get_webview_window(WINDOW_LABEL) {
-                acknowledge_on_focus(&window);
-            }
+            // The widget's window is created here, so that it can be
+            // transparent, frameless and without a taskbar button.
+            let window = create_window(&*app)?;
+            acknowledge_on_focus(&window);
 
             // The chime file is written once, at startup: the alarm plays
             // it when a turn finishes.
@@ -898,7 +982,9 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::watched_label;
+    use super::{
+        watched_label, WINDOW_DECORATIONS, WINDOW_HEIGHT, WINDOW_LABEL, WINDOW_WIDTH,
+    };
     use crate::state::{Indicator, WatchState, WatchView, WidgetState};
 
     /// A widget state that watches the given session.
@@ -960,6 +1046,9 @@ mod tests {
     /// at compile time and `dist/` is gitignored, so `cargo test` would fail on
     /// a clean checkout.
     ///
+    /// The window itself is created in Rust — transparency can only be
+    /// chosen when a window is created — so the geometry is pinned where the
+    /// builder reads it from.
     #[test]
     fn scaffold_builds() {
         let config_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tauri.conf.json");
@@ -971,9 +1060,17 @@ mod tests {
 
         assert_eq!(conf["identifier"], "com.minimaxusage.widget");
 
-        let window = &conf["app"]["windows"][0];
-        assert_eq!(window["width"], 300);
-        assert_eq!(window["height"], 224);
-        assert_eq!(window["decorations"], false);
+        let windows = conf["app"]["windows"]
+            .as_array()
+            .expect("the window list should be an array");
+        assert!(
+            windows.is_empty(),
+            "the widget's window is created in Rust, not by the configuration"
+        );
+
+        assert_eq!(WINDOW_WIDTH, 300.0);
+        assert_eq!(WINDOW_HEIGHT, 224.0);
+        assert!(!WINDOW_DECORATIONS, "the widget is frameless");
+        assert_eq!(WINDOW_LABEL, "main");
     }
 }

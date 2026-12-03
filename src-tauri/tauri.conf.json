@@ -11,21 +11,7 @@
   },
   "app": {
     "withGlobalTauri": true,
-    "windows": [
-      {
-        "label": "main",
-        "title": "MiniMax Usage",
-        "width": 300,
-        "height": 224,
-        "decorations": false,
-        "transparent": true,
-        "alwaysOnTop": true,
-        "skipTaskbar": true,
-        "resizable": false,
-        "shadow": false,
-        "visible": true
-      }
-    ],
+    "windows": [],
     "security": {
       "csp": null
     }
