@@ -33,6 +33,20 @@ use tauri::{
 use crate::settings::Settings;
 use crate::state::{AppState, WatchState, WidgetState, MISSING_POLLS_BEFORE_ENDED};
 
+// The window styles that decide whether a window shows up in the taskbar.
+// The `windows` crate gets these features from Tauri itself, so the
+// manifest does not have to ask for them.
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SWP_NOSIZE,
+};
+
+/// The extended style of a window that never shows up in the taskbar.
+const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
+
+/// The extended style of a window that does show up in the taskbar.
+const WS_EX_APPWINDOW: isize = 0x0004_0000;
+
 /// The label of the widget's window.
 const WINDOW_LABEL: &str = "main";
 
@@ -582,7 +596,39 @@ fn create_window(app: &tauri::App) -> tauri::Result<WebviewWindow> {
         place_window_top_right(&window);
     }
 
+    hide_from_taskbar(&window);
+
     Ok(window)
+}
+
+/// Keeps the widget out of the taskbar and out of the Alt+Tab list.
+///
+/// Tauri asks the shell to drop the window from the taskbar, but the window
+/// keeps the "application window" style, and that style puts it back. The tool
+/// window style is the part Windows respects, so it is set here as well.
+fn hide_from_taskbar(window: &WebviewWindow) {
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let wanted = (style & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW;
+
+        if wanted != style {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, wanted);
+            // The frame has to be recomputed for the new style to take hold.
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
 }
 
 /// Whether the widget has a saved window position.
