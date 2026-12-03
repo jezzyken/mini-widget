@@ -6,6 +6,7 @@
 //! state, commands and background loops are added in later tasks.
 
 pub mod key;
+pub mod quota;
 pub mod settings;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
