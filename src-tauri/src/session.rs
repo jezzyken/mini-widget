@@ -25,6 +25,15 @@ pub const MAX_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 /// poll.
 pub const MAX_READ_PER_TICK: u64 = 4 * 1024 * 1024;
 
+/// The offset of a tailer that was armed on a transcript that did not exist
+/// yet.
+///
+/// The tailer cannot know where the end of a file that is not there is, so it
+/// arms at this sentinel instead of at byte 0. The first poll that finds the
+/// file arms it at the file's current end, so the history the file was
+/// created with is never replayed as new activity.
+const OFFSET_UNARMED: u64 = u64::MAX;
+
 /// The number of idle polls after which a complete but unterminated line is
 /// flushed as a line.
 pub const IDLE_TICKS_BEFORE_FLUSH: u32 = 3;
@@ -229,6 +238,11 @@ pub struct TailResult {
     /// file: a re-read of a transcript larger than [`MAX_READ_PER_TICK`]
     /// takes several polls, and the lines of all of them are history.
     ///
+    /// It is also set on the first poll that finds a transcript which did not
+    /// exist when the tailer was armed. That poll reads nothing at all — the
+    /// tailer arms at the end of the file it just found — so the caller must
+    /// not treat anything of that poll as new activity either.
+    ///
     /// The caller must not treat the lines of such a poll as new turns.
     pub reset: bool,
 }
@@ -258,8 +272,15 @@ impl Tailer {
     ///
     /// The turns that finished before arming are never replayed: the tailer
     /// starts at the end of the file.
+    ///
+    /// When `path` does not exist yet, the tailer cannot know where the end
+    /// of the file will be, so it arms at [`OFFSET_UNARMED`] and waits. The
+    /// first poll that finds the file arms it at the end of that file, so the
+    /// history the file was created with is never replayed either.
     pub fn new(path: PathBuf) -> Tailer {
-        let offset = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+        let offset = std::fs::metadata(&path)
+            .map(|meta| meta.len())
+            .unwrap_or(OFFSET_UNARMED);
 
         Tailer {
             path,
@@ -286,6 +307,18 @@ impl Tailer {
             };
         };
         let len = metadata.len();
+
+        if self.offset == OFFSET_UNARMED {
+            // The transcript appeared after the tailer was armed. Arm it at
+            // the end of the file: the history it was created with is not
+            // new activity and must not be replayed.
+            self.offset = len;
+            return TailResult {
+                lines: Vec::new(),
+                missing: false,
+                reset: true,
+            };
+        }
 
         // The lines of this poll are historical if the reader is still
         // working through a transcript it had to start over.
@@ -858,10 +891,58 @@ mod tests {
 
         assert_eq!(result.lines.len(), 1);
         assert_eq!(result.lines[0], completing_line());
+        assert!(!result.reset, "a line appended after arming is new activity");
 
         let again = tailer.poll();
 
         assert!(again.lines.is_empty(), "a line must not be reported twice");
+    }
+
+    #[test]
+    fn transcript_appearing_later_is_not_replayed() {
+        let path = temp_root("transcript_appearing_later_is_not_replayed").join("transcript.jsonl");
+        assert!(!path.exists(), "the transcript must not exist yet");
+
+        let mut tailer = Tailer::new(path.clone());
+
+        // The transcript shows up with history already in it.
+        write_file(&path, &format!("{}\n", completing_line()));
+
+        let first = tailer.poll();
+
+        assert!(!first.missing, "the transcript exists now");
+        assert!(first.reset, "the first poll of a new transcript resets");
+        assert!(
+            first.lines.is_empty(),
+            "the history of a new transcript must not be replayed"
+        );
+
+        // Only what is written from now on is new activity.
+        append_to(&path, &format!("{}\n", completing_line()));
+
+        let second = tailer.poll();
+
+        assert_eq!(second.lines.len(), 1);
+        assert_eq!(second.lines[0], completing_line());
+        assert!(!second.reset, "the line written after the reset is new");
+    }
+
+    #[test]
+    fn arming_on_existing_transcript_reads_only_later_lines() {
+        let path = temp_transcript("arming_on_existing_transcript_reads_only_later_lines");
+        append_to(&path, &format!("{}\n", completing_line()));
+
+        let mut tailer = Tailer::new(path.clone());
+
+        let new_line = r#"{"type":"assistant","isSidechain":false,"message":{"stop_reason":"end_turn","model":"claude-x","content":[{"type":"text","text":"Later."}]}}"#
+            .to_owned();
+        append_to(&path, &format!("{new_line}\n"));
+
+        let result = tailer.poll();
+
+        assert_eq!(result.lines.len(), 1);
+        assert_eq!(result.lines[0], new_line);
+        assert!(!result.reset, "arming on an existing transcript does not reset");
     }
 
     #[test]
