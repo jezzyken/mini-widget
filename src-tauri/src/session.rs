@@ -8,11 +8,26 @@
 //! *text* block hold the agent's final answer. A `end_turn` entry with only
 //! a thinking block is an intermediate step, not a finish.
 
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 /// The maximum length of an excerpt, in characters.
 pub const EXCERPT_LIMIT: usize = 140;
+
+/// The maximum number of bytes the tailer holds in its partial-line buffer.
+///
+/// A single transcript line can be megabytes long; the cap keeps a runaway
+/// buffer from growing without bound.
+pub const MAX_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+
+/// The maximum number of bytes the tailer reads from the transcript in one
+/// poll.
+pub const MAX_READ_PER_TICK: u64 = 4 * 1024 * 1024;
+
+/// The number of idle polls after which a complete but unterminated line is
+/// flushed as a line.
+pub const IDLE_TICKS_BEFORE_FLUSH: u32 = 3;
 
 /// The maximum number of bytes [`read_title`] reads from the start of a
 /// transcript. The largest transcripts are tens of megabytes; the title is
@@ -181,8 +196,6 @@ pub fn latest_session_id(root: &Path) -> Option<String> {
 /// the first megabyte is read: the largest transcripts are tens of
 /// megabytes, and the title is written near the beginning.
 pub fn read_title(path: &Path) -> Option<String> {
-    use std::io::Read;
-
     let file = std::fs::File::open(path).ok()?;
     let mut buffer = Vec::new();
     file.take(TITLE_READ_LIMIT).read_to_end(&mut buffer).ok()?;
@@ -200,6 +213,182 @@ pub fn read_title(path: &Path) -> Option<String> {
 /// The short form of a session id, as shown in the widget.
 pub fn short_id(id: &str) -> String {
     id.chars().take(8).collect()
+}
+
+/// The outcome of one [`Tailer::poll`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TailResult {
+    /// The complete lines the transcript grew by since the last poll.
+    pub lines: Vec<String>,
+    /// The transcript no longer exists.
+    pub missing: bool,
+    /// The lines are historical, not new turns.
+    ///
+    /// This is set on the poll that notices the transcript shrank, and on
+    /// every later poll until the reader has caught up with the end of the
+    /// file: a re-read of a transcript larger than [`MAX_READ_PER_TICK`]
+    /// takes several polls, and the lines of all of them are history.
+    ///
+    /// The caller must not treat the lines of such a poll as new turns.
+    pub reset: bool,
+}
+
+/// Follows a Claude Code transcript while it grows.
+///
+/// The transcripts are large — the largest one is tens of megabytes — so the
+/// tailer never re-reads what it has already seen: it keeps a byte offset
+/// and reads only what was appended since the last poll.
+pub struct Tailer {
+    /// The transcript being followed. It is resolved once, when the tailer
+    /// is armed.
+    pub path: PathBuf,
+    /// How far the tailer has read, in bytes.
+    pub offset: u64,
+    /// The bytes of the line that has not been terminated by a newline yet.
+    pub buffer: Vec<u8>,
+    /// How many consecutive polls have seen no new bytes.
+    pub idle_ticks: u32,
+    /// Whether the reader is still working through a transcript it had to
+    /// start over. The lines it reports meanwhile are historical.
+    pub suppress: bool,
+}
+
+impl Tailer {
+    /// Arms the tailer at the current end of `path`.
+    ///
+    /// The turns that finished before arming are never replayed: the tailer
+    /// starts at the end of the file.
+    pub fn new(path: PathBuf) -> Tailer {
+        let offset = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+
+        Tailer {
+            path,
+            offset,
+            buffer: Vec::new(),
+            idle_ticks: 0,
+            suppress: false,
+        }
+    }
+
+    /// Reads whatever the transcript grew by since the last poll.
+    ///
+    /// The offset advances by the bytes actually read, not by the length the
+    /// file has, so a file that is being written concurrently is never
+    /// skipped over. A transcript that shrank — because it was truncated or
+    /// replaced — is re-read from the start, and the lines it produces are
+    /// reported with `reset` set: they are history, not new turns.
+    pub fn poll(&mut self) -> TailResult {
+        let Ok(metadata) = std::fs::metadata(&self.path) else {
+            return TailResult {
+                lines: Vec::new(),
+                missing: true,
+                reset: false,
+            };
+        };
+        let len = metadata.len();
+
+        // The lines of this poll are historical if the reader is still
+        // working through a transcript it had to start over.
+        let mut reset = self.suppress;
+
+        if len < self.offset {
+            // The transcript was truncated or replaced: read it again from
+            // the start. The lines that come back are history, not turns.
+            self.offset = 0;
+            self.buffer.clear();
+            self.suppress = true;
+            reset = true;
+        }
+
+        let Some(chunk) = self.read_chunk() else {
+            // The file went away between the metadata call and the open.
+            return TailResult {
+                lines: Vec::new(),
+                missing: true,
+                reset: false,
+            };
+        };
+
+        let bytes_read = chunk.len() as u64;
+        self.offset += bytes_read;
+        self.buffer.extend_from_slice(&chunk);
+
+        // Keep the buffer bounded: drop everything up to the last newline and
+        // resync there, so the partial line that follows it is still whole.
+        if self.buffer.len() > MAX_BUFFER_BYTES {
+            match self.buffer.iter().rposition(|byte| *byte == b'\n') {
+                Some(index) => {
+                    self.buffer.drain(..=index);
+                }
+                None => self.buffer.clear(),
+            }
+            // A single line longer than the cap cannot be resynced: there is
+            // no newline left to cut at, so the rest of it goes too.
+            if self.buffer.len() > MAX_BUFFER_BYTES {
+                self.buffer.clear();
+            }
+        }
+
+        let mut lines = Vec::new();
+        if let Some(index) = self.buffer.iter().rposition(|byte| *byte == b'\n') {
+            let complete: Vec<u8> = self.buffer.drain(..=index).collect();
+            for raw in complete.split(|byte| *byte == b'\n') {
+                let line = String::from_utf8_lossy(raw);
+                if !line.trim().is_empty() {
+                    lines.push(line.into_owned());
+                }
+            }
+        }
+
+        if bytes_read > 0 {
+            self.idle_ticks = 0;
+        }
+        if self.buffer.is_empty() {
+            self.idle_ticks = 0;
+        } else if self.offset >= len {
+            // The writer has gone quiet with an unterminated line in hand.
+            // Once it has stayed quiet long enough, a line that parses as a
+            // JSON object is complete even without its newline.
+            self.idle_ticks += 1;
+            if self.idle_ticks >= IDLE_TICKS_BEFORE_FLUSH && is_json_object(&self.buffer) {
+                lines.push(String::from_utf8_lossy(&self.buffer).into_owned());
+                self.buffer.clear();
+                self.idle_ticks = 0;
+            }
+        }
+
+        // The reader has caught up with the end of the file: whatever is
+        // written after this is a new turn again.
+        if self.suppress && self.offset >= len {
+            self.suppress = false;
+        }
+
+        TailResult {
+            lines,
+            missing: false,
+            reset,
+        }
+    }
+
+    /// Reads at most [`MAX_READ_PER_TICK`] bytes from the current offset.
+    fn read_chunk(&mut self) -> Option<Vec<u8>> {
+        let mut file = std::fs::File::open(&self.path).ok()?;
+        file.seek(SeekFrom::Start(self.offset)).ok()?;
+
+        let mut chunk = Vec::new();
+        file.take(MAX_READ_PER_TICK)
+            .read_to_end(&mut chunk)
+            .ok()?;
+
+        Some(chunk)
+    }
+}
+
+/// Whether `bytes` parse as a JSON object.
+fn is_json_object(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(bytes)
+        .map(|value| value.is_object())
+        .unwrap_or(false)
 }
 
 /// A transcript found under a projects root.
@@ -391,13 +580,61 @@ mod tests {
 
     #[test]
     fn excerpt_is_truncated_and_single_line() {
-        let text = format!("{}\nsecond line\n{}", "a".repeat(200), "b".repeat(200));
+        // The fixture is longer than the limit, and its second line falls
+        // inside it so the collapsed whitespace is still visible.
+        let text = format!("{}\nsecond line\n{}", "a".repeat(50), "b".repeat(400));
 
         let completion = completion_from_line(&end_turn_with_text(&text))
             .expect("end_turn with text should complete");
 
-        assert!(completion.excerpt.chars().count() <= EXCERPT_LIMIT);
+        // Exactly the limit, not merely at most the limit: a shorter excerpt
+        // would still satisfy a `<=` assertion.
+        assert_eq!(completion.excerpt.chars().count(), EXCERPT_LIMIT);
         assert!(!completion.excerpt.contains('\n'));
+        // The newline between the lines collapses to a single space.
+        assert!(
+            completion.excerpt.contains("second line"),
+            "unexpected excerpt: {}",
+            completion.excerpt
+        );
+        assert!(
+            !completion.excerpt.contains("second  line"),
+            "unexpected excerpt: {}",
+            completion.excerpt
+        );
+    }
+
+    #[test]
+    fn absent_is_sidechain_is_a_completion() {
+        let line = end_turn_with_text("Done.").replace("\"isSidechain\":false,", "");
+
+        assert!(!line.contains("isSidechain"));
+        assert!(
+            completion_from_line(&line).is_some(),
+            "a missing isSidechain means the entry is not a sidechain"
+        );
+    }
+
+    #[test]
+    fn absent_model_is_a_completion() {
+        let line = end_turn_with_text("Done.").replace("\"model\":\"claude-x\",", "");
+
+        assert!(!line.contains("model"));
+        assert!(
+            completion_from_line(&line).is_some(),
+            "a missing model is not the synthetic model"
+        );
+    }
+
+    #[test]
+    fn stop_sequence_with_synthetic_model_is_not_a_completion() {
+        let line = assistant_line(
+            "\"stop_sequence\"",
+            "\"<synthetic>\"",
+            r#"[{"type":"text","text":"working"}]"#,
+        );
+
+        assert!(completion_from_line(&line).is_none());
     }
 
     #[test]
@@ -570,5 +807,236 @@ mod tests {
     #[test]
     fn short_id_is_eight_characters() {
         assert_eq!(short_id(UUID), "e7bf25f2");
+    }
+
+    /// A transcript file for one tailer test, in a fresh temp directory.
+    fn temp_transcript(test_name: &str) -> PathBuf {
+        let dir = temp_root(test_name);
+        let path = dir.join("transcript.jsonl");
+        write_file(&path, "");
+        path
+    }
+
+    /// Appends `body` to the file at `path`.
+    fn append_to(path: &Path, body: &str) {
+        use std::io::Write;
+
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)
+            .expect("failed to open file for appending");
+        file.write_all(body.as_bytes()).expect("failed to append");
+    }
+
+    /// A transcript line that completes a turn.
+    fn completing_line() -> String {
+        r#"{"type":"assistant","isSidechain":false,"message":{"stop_reason":"end_turn","model":"claude-x","content":[{"type":"text","text":"Done."}]}}"#
+            .to_owned()
+    }
+
+    #[test]
+    fn arming_does_not_replay_old_turns() {
+        let path = temp_transcript("arming_does_not_replay_old_turns");
+        append_to(&path, &format!("{}\n", completing_line()));
+
+        let mut tailer = Tailer::new(path);
+
+        let result = tailer.poll();
+
+        assert!(result.lines.is_empty(), "old turns must not be replayed");
+    }
+
+    #[test]
+    fn appended_completion_is_detected_once() {
+        let path = temp_transcript("appended_completion_is_detected_once");
+        let mut tailer = Tailer::new(path.clone());
+
+        append_to(&path, &format!("{}\n", completing_line()));
+
+        let result = tailer.poll();
+
+        assert_eq!(result.lines.len(), 1);
+        assert_eq!(result.lines[0], completing_line());
+
+        let again = tailer.poll();
+
+        assert!(again.lines.is_empty(), "a line must not be reported twice");
+    }
+
+    #[test]
+    fn partial_line_does_not_fire() {
+        let path = temp_transcript("partial_line_does_not_fire");
+        let mut tailer = Tailer::new(path.clone());
+
+        append_to(&path, &completing_line()[..40]);
+
+        let result = tailer.poll();
+
+        assert!(result.lines.is_empty(), "an unterminated line is not a line");
+    }
+
+    #[test]
+    fn partial_line_fires_when_the_rest_arrives() {
+        let path = temp_transcript("partial_line_fires_when_the_rest_arrives");
+        let mut tailer = Tailer::new(path.clone());
+        let line = completing_line();
+
+        append_to(&path, &line[..40]);
+        assert!(tailer.poll().lines.is_empty());
+
+        append_to(&path, &format!("{}\n", &line[40..]));
+        let result = tailer.poll();
+
+        assert_eq!(result.lines.len(), 1);
+        assert_eq!(result.lines[0], line);
+    }
+
+    #[test]
+    fn trailing_buffer_is_flushed_after_three_idle_ticks() {
+        let path = temp_transcript("trailing_buffer_is_flushed_after_three_idle_ticks");
+        let mut tailer = Tailer::new(path.clone());
+
+        // A complete JSON object with no terminating newline.
+        append_to(&path, &completing_line());
+
+        assert!(tailer.poll().lines.is_empty());
+        assert!(tailer.poll().lines.is_empty());
+
+        let result = tailer.poll();
+
+        assert_eq!(result.lines.len(), 1);
+        assert_eq!(result.lines[0], completing_line());
+    }
+
+    #[test]
+    fn unparseable_buffer_is_not_flushed() {
+        let path = temp_transcript("unparseable_buffer_is_not_flushed");
+        let mut tailer = Tailer::new(path.clone());
+
+        append_to(&path, r#"{"type":"assis"#);
+
+        for _ in 0..3 {
+            assert!(tailer.poll().lines.is_empty());
+        }
+    }
+
+    #[test]
+    fn shrinking_file_resets_and_suppresses() {
+        let path = temp_transcript("shrinking_file_resets_and_suppresses");
+        append_to(&path, &"x".repeat(200));
+        let mut tailer = Tailer::new(path.clone());
+
+        // The transcript is replaced by a much shorter one.
+        std::fs::write(&path, format!("{}\n", completing_line())).expect("failed to replace file");
+
+        let result = tailer.poll();
+
+        assert!(result.reset, "a shrinking file must be re-read from zero");
+        assert_eq!(result.lines.len(), 1);
+        assert_eq!(result.lines[0], completing_line());
+
+        // The reader caught up with the end of the file, so the turns that
+        // follow are new again.
+        let after = tailer.poll();
+
+        assert!(!after.reset, "the reader has caught up");
+        assert!(!tailer.suppress, "suppression ends once the reader caught up");
+    }
+
+    #[test]
+    fn a_re_read_that_spans_polls_stays_historical() {
+        let path = temp_transcript("a_re_read_that_spans_polls_stays_historical");
+        append_to(&path, &"x".repeat(8 * 1024 * 1024));
+        let mut tailer = Tailer::new(path.clone());
+
+        // The transcript is replaced by one that is shorter than what the
+        // tailer had read, but longer than a single read: the re-read takes
+        // several polls, and the lines of all of them are history.
+        let mut body = String::new();
+        for _ in 0..80 {
+            body.push_str(&"x".repeat(64 * 1024));
+            body.push('\n');
+        }
+        body.push_str(&completing_line());
+        body.push('\n');
+        std::fs::write(&path, body).expect("failed to replace file");
+
+        let first = tailer.poll();
+
+        assert!(first.reset, "the shrink must be reported");
+        assert!(
+            tailer.suppress,
+            "the reader has not caught up with the end of the file"
+        );
+
+        let second = tailer.poll();
+
+        assert!(
+            second.reset,
+            "every poll of a re-read must report the lines as historical"
+        );
+        assert!(
+            second.lines.iter().any(|line| line == &completing_line()),
+            "the re-read produced the completing line"
+        );
+    }
+
+    #[test]
+    fn offset_advances_by_bytes_actually_read() {
+        let path = temp_transcript("offset_advances_by_bytes_actually_read");
+        let mut tailer = Tailer::new(path.clone());
+
+        append_to(&path, &"x".repeat(100));
+        tailer.poll();
+
+        assert_eq!(tailer.offset, 100);
+    }
+
+    #[test]
+    fn missing_file_is_reported() {
+        let path = temp_transcript("missing_file_is_reported");
+        let mut tailer = Tailer::new(path.clone());
+
+        std::fs::remove_file(&path).expect("failed to remove file");
+
+        let result = tailer.poll();
+
+        assert!(result.missing, "an absent transcript must be reported");
+        assert!(result.lines.is_empty());
+    }
+
+    #[test]
+    fn oversized_buffer_is_capped() {
+        let path = temp_transcript("oversized_buffer_is_capped");
+        let mut tailer = Tailer::new(path.clone());
+
+        // Nine mebibytes without a newline, then a newline and a completing
+        // line.
+        append_to(&path, &"x".repeat(9 * 1024 * 1024));
+
+        let mut lines = Vec::new();
+        for _ in 0..4 {
+            let result = tailer.poll();
+            assert!(
+                tailer.buffer.len() <= MAX_BUFFER_BYTES,
+                "the buffer grew to {} bytes",
+                tailer.buffer.len()
+            );
+            lines.extend(result.lines);
+        }
+
+        append_to(&path, &format!("\n{}\n", completing_line()));
+
+        for _ in 0..4 {
+            let result = tailer.poll();
+            assert!(tailer.buffer.len() <= MAX_BUFFER_BYTES);
+            lines.extend(result.lines);
+        }
+
+        assert!(
+            lines.iter().any(|line| line == &completing_line()),
+            "the completing line must still be detected after the resync"
+        );
     }
 }
