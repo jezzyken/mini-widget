@@ -60,8 +60,13 @@ pub struct Quota {
 }
 
 /// The API's response envelope.
+///
+/// `model_remains` defaults to empty so that an error body — which may carry
+/// only `base_resp` — still reports the API's status message rather than a
+/// JSON deserialization failure.
 #[derive(Debug, Deserialize)]
 struct ApiEnvelope {
+    #[serde(default)]
     model_remains: Vec<ApiWindow>,
     base_resp: ApiBase,
 }
@@ -199,6 +204,14 @@ mod tests {
     #[test]
     fn non_zero_status_code_is_an_error() {
         let body = r#"{"model_remains":[],"base_resp":{"status_code":1004,"status_msg":"bad key"}}"#;
+
+        let err = parse(body).expect_err("non-zero status_code should fail");
+
+        assert!(err.contains("bad key"), "error was: {err}");
+
+        // An error body may carry no buckets at all; the status message must
+        // still be what the caller sees.
+        let body = r#"{"base_resp":{"status_code":1004,"status_msg":"bad key"}}"#;
 
         let err = parse(body).expect_err("non-zero status_code should fail");
 
