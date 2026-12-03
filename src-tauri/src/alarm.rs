@@ -11,16 +11,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-// `PlaySoundEx`, which the `windows` crate does not expose.
-//
-// The signature is written with plain types so that the crate does not need
-// the `Win32_Foundation` feature for `HMODULE`.
-windows::core::link!("winmm.dll" "system" fn PlaySoundEx(
-    pszSound: *const u16,
-    hmod: *mut std::ffi::c_void,
-    fdwFlags: u32,
-) -> i32);
-
 /// How long the alarm waits before chiming again.
 pub const REPEAT_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -177,10 +167,17 @@ pub fn play_chime(path: &Path) -> Result<(), String> {
 
 /// Plays the WAV file at `path` once, without blocking the caller.
 ///
-/// `PlaySoundEx` is used rather than `PlaySoundW`, because it can be told
-/// not to take over the audio device.
+/// The two flags that matter are `SND_NODEFAULT`, which keeps a missing file
+/// silent instead of falling back to the system beep, and `SND_NOSTOP`, which
+/// leaves the sound that is already playing alone: the widget never cuts off
+/// the music the user is listening to.
+///
+/// There is no `PlaySoundEx` in Windows: `winmm.dll` exports `PlaySoundW` and
+/// `PlaySoundA`, and nothing else for this job. The flags above are what the
+/// function is called for.
 fn play_sound(path: &Path) -> Result<(), String> {
-    use windows::Win32::Media::Audio::{SND_ASYNC, SND_FILENAME, SND_NODEFAULT};
+    use windows::core::PCWSTR;
+    use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FILENAME, SND_NODEFAULT, SND_NOSTOP};
 
     let wide: Vec<u16> = path
         .to_string_lossy()
@@ -188,16 +185,12 @@ fn play_sound(path: &Path) -> Result<(), String> {
         .chain(std::iter::once(0))
         .collect();
 
-    let played = unsafe {
-        PlaySoundEx(
-            wide.as_ptr(),
-            std::ptr::null_mut(),
-            (SND_FILENAME | SND_ASYNC | SND_NODEFAULT).0,
-        )
-    };
+    let flags = SND_FILENAME | SND_ASYNC | SND_NODEFAULT | SND_NOSTOP;
 
-    if played == 0 {
-        return Err(format!("PlaySoundEx failed for {}", path.display()));
+    let played = unsafe { PlaySoundW(PCWSTR(wide.as_ptr()), None, flags) };
+
+    if !played.as_bool() {
+        return Err(format!("PlaySoundW failed for {}", path.display()));
     }
     Ok(())
 }
