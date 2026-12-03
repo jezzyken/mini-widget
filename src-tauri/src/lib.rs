@@ -7,6 +7,7 @@
 
 pub mod key;
 pub mod quota;
+pub mod session;
 pub mod settings;
 pub mod state;
 
