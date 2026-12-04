@@ -68,9 +68,12 @@ def main():
     transcript = PROJECTS / f"{session_id}.jsonl"
 
     PROJECTS.mkdir(parents=True, exist_ok=True)
-    # Start from an empty file: the tailer arms at the end of the file, so
-    # everything written from here on is new.
-    transcript.write_text("", encoding="utf-8")
+    # The transcript must already exist and be empty BEFORE the widget starts:
+    # the tailer arms at the end of the file, so everything written from here
+    # on is new. Truncating it now would look like the file shrank.
+    if not transcript.exists():
+        print("ERROR: the transcript must exist and be empty before the widget starts")
+        return 1
     print("transcript:", transcript, "size", transcript.stat().st_size)
 
     time.sleep(2)
