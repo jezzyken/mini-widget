@@ -22,6 +22,7 @@ pub mod tray;
 #[cfg(test)]
 pub mod test_support;
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -32,7 +33,7 @@ use tauri::{
 };
 
 use crate::settings::Settings;
-use crate::state::{AppState, WatchState, WidgetState, MISSING_POLLS_BEFORE_ENDED};
+use crate::state::{AppState, WatchRuntime, WatchState, WidgetState, MISSING_POLLS_BEFORE_ENDED};
 
 // The window styles that decide whether a window shows up in the taskbar.
 // The `windows` crate gets these features from Tauri itself, so the
@@ -254,6 +255,29 @@ fn watch_window_events(window: &WebviewWindow) {
     });
 }
 
+/// Points the watch at a transcript and arms it.
+///
+/// The gate belongs to the watch, and a watch starts empty. The tailer arms
+/// at the end of the transcript, so the turns that finished before the watch
+/// started are never replayed: an answer that is still waiting for its
+/// background agent goes with the rest of that history, and an answer held
+/// for another session is never released by this one's turn end.
+///
+/// The consequence is that re-watching a session discards an answer that was
+/// still held: the turn end that would have released it has already been
+/// read, and the tailer re-arms past it. The alarm does not ring for that
+/// turn.
+fn arm_watch(watch: &mut WatchRuntime, id: &str, path: PathBuf, title: Option<String>) {
+    watch.gate = alarm::AlarmGate::default();
+    watch.session_id = Some(id.to_string());
+    watch.tailer = Some(session::Tailer::new(path));
+    watch.title = title;
+    watch.state = WatchState::Watching;
+    // The watch is armed: a completion of this session rings the alarm.
+    watch.armed = true;
+    watch.missing_polls = 0;
+}
+
 /// Starts watching a session.
 ///
 /// The transcript is resolved first: when it cannot be found the existing
@@ -271,13 +295,7 @@ fn start_watch(state: &AppState, session_id: &str) -> Result<(), String> {
 
     {
         let mut watch = state.watch.lock().unwrap();
-        watch.session_id = Some(id.to_string());
-        watch.tailer = Some(session::Tailer::new(path));
-        watch.title = title;
-        watch.state = WatchState::Watching;
-        // The watch is armed: a completion of this session rings the alarm.
-        watch.armed = true;
-        watch.missing_polls = 0;
+        arm_watch(&mut watch, id, path, title);
     }
 
     {
@@ -410,8 +428,10 @@ fn spawn_watch_loop(app: AppHandle) {
             let mut changed = false;
             // The completions are collected while the watch lock is held and
             // fired after it is released, so the alarm lock is never taken
-            // while the watch lock is.
-            let mut completions: Vec<(Option<String>, String)> = Vec::new();
+            // while the watch lock is. Each one carries the number of turns
+            // that finished since the last release, so that a turn the gate
+            // deferred is still counted.
+            let mut completions: Vec<(Option<String>, String, u32)> = Vec::new();
             // The session the completions belong to. It is read while the
             // watch lock is held, so the alarm can be told which session it
             // is firing for.
@@ -464,8 +484,21 @@ fn spawn_watch_loop(app: AppHandle) {
                                 }
 
                                 if let Some(completion) = session::completion_from_line(line) {
-                                    completions.push((watch.title.clone(), completion.excerpt));
+                                    // The answer is held, not rung: a turn that
+                                    // ends while a background subagent is
+                                    // still running is not the end of the
+                                    // session.
+                                    watch.gate.hold(completion.excerpt);
                                     changed = true;
+                                }
+
+                                if let Some(end) = session::turn_end_from_line(line) {
+                                    // The turn end releases the held answer,
+                                    // and only then does the alarm ring.
+                                    if let Some((excerpt, turns)) = watch.gate.release(end) {
+                                        completions.push((watch.title.clone(), excerpt, turns));
+                                        changed = true;
+                                    }
                                 }
                             }
                         }
@@ -479,7 +512,7 @@ fn spawn_watch_loop(app: AppHandle) {
             // The watch lock is released here: the alarm is fired without it.
             let mut new_episode: Option<String> = None;
 
-            for (title, excerpt) in completions {
+            for (title, excerpt, turns) in completions {
                 // The watch is checked again under the alarm lock: a session
                 // that the user un-watched while the completions were
                 // collected is not fired for.
@@ -487,6 +520,7 @@ fn spawn_watch_loop(app: AppHandle) {
                     watched_session.as_deref(),
                     title,
                     excerpt.clone(),
+                    turns,
                     now,
                 );
                 if fired {
@@ -904,10 +938,14 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::{
-        is_alarm_popup_at, ALARM_POPUP_WINDOW_MS, WINDOW_DECORATIONS, WINDOW_HEIGHT, WINDOW_LABEL,
-        WINDOW_WIDTH,
+        arm_watch, is_alarm_popup_at, ALARM_POPUP_WINDOW_MS, WINDOW_DECORATIONS, WINDOW_HEIGHT,
+        WINDOW_LABEL, WINDOW_WIDTH,
     };
+    use crate::session::TurnEnd;
+    use crate::state::WatchRuntime;
 
     /// The path of the frontend, relative to the crate.
     fn frontend_path(name: &str) -> std::path::PathBuf {
@@ -1004,5 +1042,37 @@ mod tests {
     #[test]
     fn there_is_no_pop_up_without_a_pop_up() {
         assert!(!is_alarm_popup_at(1_000, 0));
+    }
+
+    /// Re-watching a session discards an answer that was still held.
+    ///
+    /// The tailer re-arms at the end of the transcript, so the turn end that
+    /// would have released the answer can never be read: the alarm does not
+    /// ring for that turn.
+    #[test]
+    fn a_re_watch_discards_a_held_answer() {
+        let mut watch = WatchRuntime::new();
+        watch.gate.hold("Done.".to_string());
+        assert_eq!(watch.gate.held(), Some("Done."));
+        assert_eq!(watch.gate.turns(), 1, "the held turn is counted");
+
+        arm_watch(
+            &mut watch,
+            "e7bf25f2",
+            PathBuf::from("transcript.jsonl"),
+            None,
+        );
+
+        assert_eq!(watch.gate.held(), None);
+        assert_eq!(
+            watch.gate.turns(),
+            0,
+            "the discarded turn is not counted either"
+        );
+        assert_eq!(
+            watch.gate.release(TurnEnd::Idle),
+            None,
+            "the discarded answer is never released, so the alarm stays silent"
+        );
     }
 }

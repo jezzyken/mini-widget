@@ -10,6 +10,13 @@
 //!
 //! A background agent that finishes writes into the same transcript, but it
 //! is not the session's own turn, and it must never ring the alarm.
+//!
+//! A turn does not end where the answer ends: Claude Code writes a `system`
+//! record with the subtype `turn_duration` right after a turn is over. That
+//! record carries `pendingBackgroundAgentCount`, the number of background
+//! subagents that were still running when the turn ended. The harness omits
+//! the field entirely when nothing is pending — it never writes a `0` — so an
+//! absent field is what says that the session is idle.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -61,6 +68,22 @@ pub struct Completion {
     pub excerpt: String,
 }
 
+/// Whether a record belongs to a background agent rather than to the
+/// watched session.
+///
+/// The field is absent from the session's own records — a real turn-end
+/// record does not carry it — so an absent field is not a sidechain. A field
+/// that is present but is not an explicit `false` counts as a sidechain: a
+/// value that cannot be read as a boolean is never read as "not a
+/// sidechain", so a malformed record fails safe and never ends the
+/// session's turn or rings the alarm.
+fn is_sidechain(value: &serde_json::Value) -> bool {
+    match value.get("isSidechain") {
+        Some(field) => field != &serde_json::Value::Bool(false),
+        None => false,
+    }
+}
+
 /// Decides whether a transcript line means the agent has finished its turn.
 ///
 /// A line is a completion only when it is an assistant entry that is not a
@@ -75,11 +98,7 @@ pub fn completion_from_line(line: &str) -> Option<Completion> {
         return None;
     }
 
-    if value
-        .get("isSidechain")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
-    {
+    if is_sidechain(&value) {
         return None;
     }
 
@@ -104,6 +123,65 @@ pub fn completion_from_line(line: &str) -> Option<Completion> {
     Some(Completion {
         excerpt: excerpt_of(text),
     })
+}
+
+/// What Claude Code recorded when a turn ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnEnd {
+    /// The turn ended and no background subagent was still running.
+    Idle,
+    /// The turn ended with this many background subagents still running.
+    SubagentsPending(u32),
+}
+
+/// Decides whether a transcript line records the end of a turn.
+///
+/// Claude Code writes a `system` record with the subtype `turn_duration`
+/// right after a turn is over. The record carries the number of background
+/// subagents that were still running at that moment, and the harness omits
+/// the field entirely when nothing was pending.
+///
+/// A record of a sidechain is not a turn end: it belongs to a background
+/// agent, not to the watched session.
+///
+/// The count is read as a number and rounded, so a count written as `2.0` is
+/// the number it says it is.
+///
+/// A count that cannot be read is never read as "idle": a malformed count is
+/// treated as one pending subagent, so the alarm waits rather than ringing
+/// on work that is still going on.
+pub fn turn_end_from_line(line: &str) -> Option<TurnEnd> {
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+
+    if value.get("type").and_then(serde_json::Value::as_str) != Some("system") {
+        return None;
+    }
+
+    if value.get("subtype").and_then(serde_json::Value::as_str) != Some("turn_duration") {
+        return None;
+    }
+
+    if is_sidechain(&value) {
+        return None;
+    }
+
+    let count = match value.get("pendingBackgroundAgentCount") {
+        // The harness leaves the field out when nothing is pending.
+        None => return Some(TurnEnd::Idle),
+        Some(count) => count,
+    };
+
+    match count.as_f64() {
+        // A count of zero says the same thing as an absent count.
+        Some(pending) if pending == 0.0 => Some(TurnEnd::Idle),
+        Some(pending) if pending > 0.0 => {
+            let pending = pending.round().max(1.0);
+            Some(TurnEnd::SubagentsPending(pending.min(u32::MAX as f64) as u32))
+        }
+        // A count that cannot be read, or that is negative, is never read as
+        // idle: it is one pending subagent, so the alarm waits.
+        _ => Some(TurnEnd::SubagentsPending(1)),
+    }
 }
 
 /// Reads the title Claude Code attaches to a session.
@@ -1345,5 +1423,184 @@ mod tests {
             parses,
             "an unchanged buffer must not be parsed again"
         );
+    }
+
+    /// Builds a `system` / `turn_duration` line.
+    ///
+    /// The pending-count field is left out entirely when `count` is `None`,
+    /// which is how the harness writes the record when nothing is pending.
+    fn turn_end_line(count: Option<&str>) -> String {
+        match count {
+            Some(count) => format!(
+                r#"{{"type":"system","subtype":"turn_duration","durationMs":12345,"messageCount":7,"pendingBackgroundAgentCount":{count}}}"#
+            ),
+            None => {
+                r#"{"type":"system","subtype":"turn_duration","durationMs":12345,"messageCount":7}"#
+                    .to_string()
+            }
+        }
+    }
+
+    #[test]
+    fn turn_end_reports_the_pending_subagent_count() {
+        let line = turn_end_line(Some("2"));
+
+        let end = turn_end_from_line(&line).expect("a turn_duration record is a turn end");
+
+        assert_eq!(end, TurnEnd::SubagentsPending(2));
+    }
+
+    #[test]
+    fn an_absent_count_means_the_session_is_idle() {
+        let line = turn_end_line(None);
+
+        let end = turn_end_from_line(&line).expect("a turn_duration record is a turn end");
+
+        assert_eq!(end, TurnEnd::Idle);
+    }
+
+    #[test]
+    fn a_zero_count_means_the_session_is_idle() {
+        let line = turn_end_line(Some("0"));
+
+        let end = turn_end_from_line(&line).expect("a turn_duration record is a turn end");
+
+        assert_eq!(end, TurnEnd::Idle);
+    }
+
+    #[test]
+    fn a_malformed_count_is_not_idle() {
+        let line = turn_end_line(Some("\"two\""));
+
+        let end = turn_end_from_line(&line).expect("a turn_duration record is a turn end");
+
+        assert_eq!(
+            end,
+            TurnEnd::SubagentsPending(1),
+            "a count that cannot be read must never be read as idle"
+        );
+    }
+
+    #[test]
+    fn an_assistant_line_is_not_a_turn_end() {
+        let line = end_turn_with_text("Done.");
+
+        assert!(turn_end_from_line(&line).is_none());
+    }
+
+    #[test]
+    fn a_system_line_that_is_not_a_turn_duration_is_not_a_turn_end() {
+        let line = r#"{"type":"system","subtype":"compact_boundary","durationMs":1}"#.to_string();
+
+        assert!(turn_end_from_line(&line).is_none());
+    }
+
+    #[test]
+    fn a_malformed_line_is_not_a_turn_end() {
+        assert!(turn_end_from_line("not json at all").is_none());
+    }
+
+    /// A count written as a float is the number it says it is.
+    #[test]
+    fn a_float_count_is_read_as_the_number_it_is() {
+        let line = turn_end_line(Some("2.0"));
+
+        let end = turn_end_from_line(&line).expect("a turn_duration record is a turn end");
+
+        assert_eq!(end, TurnEnd::SubagentsPending(2));
+    }
+
+    /// A sidechain record belongs to a background agent, not to the session.
+    #[test]
+    fn a_sidechain_turn_end_is_not_a_turn_end() {
+        let line = r#"{"type":"system","subtype":"turn_duration","isSidechain":true,"durationMs":12345,"messageCount":7}"#.to_string();
+
+        assert!(
+            turn_end_from_line(&line).is_none(),
+            "a sidechain record must never end the session's turn"
+        );
+    }
+
+    /// A turn-end record that carries the given `isSidechain` value.
+    fn turn_end_line_with_sidechain(sidechain: &str) -> String {
+        format!(
+            r#"{{"type":"system","subtype":"turn_duration","isSidechain":{sidechain},"durationMs":12345,"messageCount":7}}"#
+        )
+    }
+
+    /// An assistant line that ends its turn with a text block and carries the
+    /// given `isSidechain` value.
+    fn end_turn_with_text_and_sidechain(text: &str, sidechain: &str) -> String {
+        format!(
+            r#"{{"type":"assistant","isSidechain":{sidechain},"message":{{"stop_reason":"end_turn","model":"claude-x","content":[{{"type":"text","text":{}}}]}}}}"#,
+            quoted(text)
+        )
+    }
+
+    #[test]
+    fn an_absent_sidechain_field_is_the_session_own_turn_end() {
+        let line = turn_end_line(None);
+
+        assert!(!line.contains("isSidechain"));
+        assert_eq!(
+            turn_end_from_line(&line),
+            Some(TurnEnd::Idle),
+            "a missing isSidechain means the record is the session's own turn end"
+        );
+    }
+
+    #[test]
+    fn a_false_sidechain_field_is_the_session_own_turn_end() {
+        let line = turn_end_line_with_sidechain("false");
+
+        assert_eq!(
+            turn_end_from_line(&line),
+            Some(TurnEnd::Idle),
+            "an explicit false means the record is the session's own turn end"
+        );
+    }
+
+    #[test]
+    fn a_true_sidechain_field_is_not_a_turn_end() {
+        let line = turn_end_line_with_sidechain("true");
+
+        assert!(
+            turn_end_from_line(&line).is_none(),
+            "a sidechain record must never end the session's turn"
+        );
+    }
+
+    #[test]
+    fn a_non_boolean_sidechain_field_is_not_a_turn_end() {
+        for value in ["\"true\"", "1", "null"] {
+            let line = turn_end_line_with_sidechain(value);
+
+            assert!(
+                turn_end_from_line(&line).is_none(),
+                "a sidechain field that cannot be read as a boolean must never end the session's turn: {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_false_sidechain_field_is_a_completion() {
+        let line = end_turn_with_text_and_sidechain("Done.", "false");
+
+        assert!(
+            completion_from_line(&line).is_some(),
+            "an explicit false means the entry is not a sidechain"
+        );
+    }
+
+    #[test]
+    fn a_non_boolean_sidechain_field_is_not_a_completion() {
+        for value in ["\"true\"", "1", "null"] {
+            let line = end_turn_with_text_and_sidechain("Done.", value);
+
+            assert!(
+                completion_from_line(&line).is_none(),
+                "a sidechain field that cannot be read as a boolean must never be a completion: {value}"
+            );
+        }
     }
 }

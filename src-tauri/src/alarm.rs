@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::session::TurnEnd;
+
 /// How long the alarm waits before chiming again.
 pub const REPEAT_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -288,23 +290,31 @@ impl AlarmEpisode {
         &self.excerpt
     }
 
-    /// Records that a turn has finished.
+    /// Records that a turn — or a batch of turns — has finished.
+    ///
+    /// `turns` is how many turns finished since the last release: the gate
+    /// counts the turns it defers, so a completion that waited for the
+    /// session to go idle is still counted when the alarm finally rings.
     ///
     /// Returns `true` when the episode starts, which is the moment the toast
     /// is shown. A turn that finishes while the episode is already ringing
     /// only bumps the turn count: it leaves the chime interval alone, so the
     /// thirty-second grid is not pushed out by every new turn.
-    pub fn fire(&mut self, title: Option<String>, excerpt: String) -> bool {
+    pub fn fire(&mut self, title: Option<String>, excerpt: String, turns: u32) -> bool {
+        // A release always implies at least one finished turn, but the count
+        // is guarded anyway: an alarm that says "0 turns finished" is a lie.
+        let turns = turns.max(1);
+
         self.title = title;
         self.excerpt = excerpt;
 
         if self.ringing {
-            self.turns += 1;
+            self.turns += turns;
             return false;
         }
 
         self.ringing = true;
-        self.turns = 1;
+        self.turns = turns;
         self.last_chime = None;
         true
     }
@@ -343,6 +353,91 @@ impl AlarmEpisode {
 impl Default for AlarmEpisode {
     fn default() -> Self {
         AlarmEpisode::new()
+    }
+}
+
+/// Holds a finished turn's answer until the session is known to be idle.
+///
+/// A turn that ends while a background subagent is still running is not the
+/// end of the session: the answer is remembered here and released only when
+/// a turn end reports that nothing is pending.
+///
+/// The gate counts the turns it defers as well as keeping the latest answer.
+/// The alarm's turn count is the count of turns that finished, so a turn that
+/// waited for the session to go idle must still be counted when the alarm
+/// finally rings.
+#[derive(Debug, Default)]
+pub struct AlarmGate {
+    /// The answer that is waiting for the session to go idle, together with
+    /// the number of turns that finished since the gate was last drained.
+    ///
+    /// The two live in one value, so they cannot come apart: a gate that
+    /// holds an answer always holds the count of the turns that produced it,
+    /// and a release hands over both or neither.
+    held: Option<Held>,
+}
+
+/// A held answer and the count of the turns that finished while it waited.
+#[derive(Debug)]
+struct Held {
+    /// The answer that is waiting for the session to go idle.
+    excerpt: String,
+    /// How many turns have finished since the gate was last drained.
+    ///
+    /// A held answer always counts at least one turn: it is the answer to a
+    /// turn that finished.
+    turns: u32,
+}
+
+impl AlarmGate {
+    /// Remembers an answer, replacing any earlier held one.
+    ///
+    /// The last answer of a session is the one the user is waiting for, so a
+    /// newer answer takes the place of an older one. The turn is counted as
+    /// it is held: a deferral must not lose a turn.
+    pub fn hold(&mut self, excerpt: String) {
+        match &mut self.held {
+            Some(held) => {
+                held.turns += 1;
+                held.excerpt = excerpt;
+            }
+            None => {
+                self.held = Some(Held {
+                    excerpt,
+                    turns: 1,
+                });
+            }
+        }
+    }
+
+    /// Releases the held answer when the turn end says the session is idle.
+    ///
+    /// The released answer comes with the number of turns that finished since
+    /// the last release, so that the alarm counts every turn that finished —
+    /// the deferred ones included.
+    ///
+    /// A turn end that still has subagents running keeps holding: the answer
+    /// and the count wait for the turn end that finds nothing pending.
+    pub fn release(&mut self, end: TurnEnd) -> Option<(String, u32)> {
+        match end {
+            TurnEnd::Idle => {
+                // The answer and the count are one value: the gate hands
+                // over both, or neither.
+                let held = self.held.take()?;
+                Some((held.excerpt, held.turns))
+            }
+            TurnEnd::SubagentsPending(_) => None,
+        }
+    }
+
+    /// The answer that is being held, if any.
+    pub fn held(&self) -> Option<&str> {
+        self.held.as_ref().map(|held| held.excerpt.as_str())
+    }
+
+    /// How many turns have finished since the gate was last drained.
+    pub fn turns(&self) -> u32 {
+        self.held.as_ref().map_or(0, |held| held.turns)
     }
 }
 
@@ -414,7 +509,7 @@ mod tests {
     fn fire_starts_an_episode() {
         let mut episode = AlarmEpisode::new();
 
-        let started = episode.fire(Some("Session".to_owned()), "Done.".to_owned());
+        let started = episode.fire(Some("Session".to_owned()), "Done.".to_owned(), 1);
 
         assert!(started);
         assert!(episode.is_ringing());
@@ -428,10 +523,10 @@ mod tests {
         let mut episode = AlarmEpisode::new();
         let t0 = Instant::now();
 
-        episode.fire(None, "first".to_owned());
+        episode.fire(None, "first".to_owned(), 1);
         episode.mark_chimed(t0);
 
-        let started = episode.fire(None, "second".to_owned());
+        let started = episode.fire(None, "second".to_owned(), 1);
 
         assert!(!started, "the episode is already ringing");
         assert_eq!(episode.turns(), 2);
@@ -450,7 +545,7 @@ mod tests {
     fn acknowledge_clears_everything() {
         let mut episode = AlarmEpisode::new();
 
-        episode.fire(Some("Session".to_owned()), "Done.".to_owned());
+        episode.fire(Some("Session".to_owned()), "Done.".to_owned(), 1);
         episode.acknowledge();
 
         assert!(!episode.is_ringing());
@@ -458,6 +553,247 @@ mod tests {
         assert!(episode.excerpt().is_empty());
         assert_eq!(episode.title(), None);
         assert!(!episode.due(Instant::now()));
+    }
+
+    /// The count of finished turns comes from the release, not from the
+    /// ringing of the alarm: a gate that deferred two turns releases them
+    /// with the count of two.
+    #[test]
+    fn the_count_of_finished_turns_is_set_from_the_release() {
+        let mut episode = AlarmEpisode::new();
+
+        episode.fire(Some("Session".to_owned()), "Done.".to_owned(), 3);
+
+        assert_eq!(episode.turns(), 3);
+    }
+
+    /// A turn that finishes while the episode is already ringing is added to
+    /// the count, and does not restart the episode.
+    #[test]
+    fn a_further_turn_adds_to_the_count() {
+        let mut episode = AlarmEpisode::new();
+
+        episode.fire(Some("Session".to_owned()), "Done.".to_owned(), 3);
+        let started = episode.fire(Some("Session".to_owned()), "Also done.".to_owned(), 1);
+
+        assert!(!started, "the episode is already ringing");
+        assert_eq!(episode.turns(), 4);
+    }
+
+    #[test]
+    fn an_idle_turn_end_releases_the_held_answer() {
+        let mut gate = AlarmGate::default();
+
+        gate.hold("Done.".to_owned());
+
+        assert_eq!(
+            gate.release(TurnEnd::Idle),
+            Some(("Done.".to_string(), 1))
+        );
+    }
+
+    #[test]
+    fn a_turn_end_with_pending_subagents_keeps_holding() {
+        let mut gate = AlarmGate::default();
+
+        gate.hold("Done.".to_owned());
+
+        assert_eq!(gate.release(TurnEnd::SubagentsPending(1)), None);
+        assert_eq!(gate.held(), Some("Done."));
+    }
+
+    #[test]
+    fn a_second_turn_end_with_pending_subagents_still_holds() {
+        let mut gate = AlarmGate::default();
+
+        gate.hold("Done.".to_owned());
+        gate.release(TurnEnd::SubagentsPending(1));
+        gate.release(TurnEnd::SubagentsPending(2));
+
+        assert_eq!(gate.held(), Some("Done."));
+    }
+
+    #[test]
+    fn nothing_is_released_when_no_answer_is_held() {
+        let mut gate = AlarmGate::default();
+
+        assert_eq!(gate.release(TurnEnd::Idle), None);
+        assert_eq!(gate.held(), None);
+    }
+
+    #[test]
+    fn a_new_answer_replaces_the_held_one() {
+        let mut gate = AlarmGate::default();
+
+        gate.hold("first".to_owned());
+        gate.hold("second".to_owned());
+
+        assert_eq!(gate.held(), Some("second"));
+        assert_eq!(
+            gate.release(TurnEnd::Idle),
+            Some(("second".to_string(), 2))
+        );
+    }
+
+    #[test]
+    fn the_gate_is_empty_after_a_release() {
+        let mut gate = AlarmGate::default();
+
+        gate.hold("Done.".to_owned());
+        gate.release(TurnEnd::Idle);
+
+        assert_eq!(gate.held(), None);
+        assert_eq!(gate.release(TurnEnd::Idle), None);
+    }
+
+    /// A completion that is deferred by a pending turn end is released when
+    /// the session goes idle.
+    #[test]
+    fn a_completion_deferred_by_a_pending_turn_end_is_released_when_the_session_goes_idle() {
+        let mut gate = AlarmGate::default();
+
+        gate.hold("Done.".to_owned());
+
+        assert_eq!(
+            gate.release(TurnEnd::SubagentsPending(1)),
+            None,
+            "the session is not idle yet"
+        );
+        assert_eq!(
+            gate.release(TurnEnd::Idle),
+            Some(("Done.".to_string(), 1)),
+            "the session is idle, so the answer is released"
+        );
+    }
+
+    /// An idle record releases the held answer, whichever turn it belongs to.
+    ///
+    /// The harness's own counter is the authority: a turn end that reports
+    /// nothing pending means that no background subagent is running, whatever
+    /// turn the record belongs to. Pairing the record with the completion
+    /// would re-implement that decision, which the harness already makes.
+    #[test]
+    fn an_idle_record_from_any_turn_releases_the_held_answer() {
+        let mut gate = AlarmGate::default();
+
+        gate.hold("first".to_owned());
+        assert_eq!(gate.release(TurnEnd::SubagentsPending(1)), None);
+
+        // This idle record belongs to a later turn than the answer above.
+        gate.hold("second".to_owned());
+        assert_eq!(
+            gate.release(TurnEnd::Idle),
+            Some(("second".to_string(), 2))
+        );
+    }
+
+    /// The released answer is the latest one: the user is waiting for the
+    /// newest answer, not for the first one that was held.
+    #[test]
+    fn the_released_excerpt_is_the_latest_answer() {
+        let mut gate = AlarmGate::default();
+
+        gate.hold("first".to_owned());
+        gate.hold("second".to_owned());
+
+        let (excerpt, _) = gate.release(TurnEnd::Idle).expect("the answer is released");
+
+        assert_eq!(excerpt, "second");
+    }
+
+    /// Two completions that are deferred and then released once are two
+    /// finished turns, not one: the gate must not lose a turn.
+    #[test]
+    fn the_turn_count_keeps_the_turns_that_were_deferred() {
+        let mut gate = AlarmGate::default();
+
+        gate.hold("first".to_owned());
+        gate.hold("second".to_owned());
+        assert_eq!(gate.release(TurnEnd::SubagentsPending(1)), None);
+
+        let (_, turns) = gate.release(TurnEnd::Idle).expect("the answer is released");
+
+        assert_eq!(turns, 2, "both deferred turns finished");
+    }
+
+    /// The counter is drained at every release, so the count never drifts.
+    #[test]
+    fn the_turn_count_is_drained_at_a_release() {
+        let mut gate = AlarmGate::default();
+
+        gate.hold("first".to_owned());
+        let (_, first) = gate.release(TurnEnd::Idle).expect("the answer is released");
+
+        gate.hold("second".to_owned());
+        let (_, second) = gate.release(TurnEnd::Idle).expect("the answer is released");
+
+        assert_eq!(first, 1);
+        assert_eq!(second, 1, "the counter starts again from zero");
+    }
+
+    /// A pending turn end defers the release; it does not discard the count.
+    #[test]
+    fn a_pending_turn_end_keeps_the_turn_count() {
+        let mut gate = AlarmGate::default();
+
+        gate.hold("Done.".to_owned());
+        assert_eq!(gate.release(TurnEnd::SubagentsPending(2)), None);
+
+        assert_eq!(gate.turns(), 1, "the deferred turn is still counted");
+        assert_eq!(
+            gate.release(TurnEnd::Idle),
+            Some(("Done.".to_string(), 1))
+        );
+    }
+
+    /// The held answer and the turn count are one thing: they are held
+    /// together, they are released together, and neither is left behind.
+    #[test]
+    fn the_answer_and_the_count_move_together() {
+        let mut gate = AlarmGate::default();
+
+        assert_eq!(gate.held(), None, "an empty gate holds nothing");
+        assert_eq!(gate.turns(), 0, "an empty gate counts nothing");
+
+        gate.hold("first".to_owned());
+        assert_eq!(gate.held(), Some("first"));
+        assert_eq!(gate.turns(), 1, "a held answer always counts its turn");
+
+        // A newer answer takes the place of the older one, and the count
+        // grows with it.
+        gate.hold("second".to_owned());
+        assert_eq!(gate.held(), Some("second"));
+        assert_eq!(gate.turns(), 2, "the second turn is counted as well");
+
+        // A pending turn end holds both.
+        assert_eq!(gate.release(TurnEnd::SubagentsPending(1)), None);
+        assert_eq!(gate.held(), Some("second"), "the answer is still held");
+        assert_eq!(gate.turns(), 2, "the count is still held");
+
+        // The release hands over both, and leaves neither behind.
+        let (excerpt, turns) = gate.release(TurnEnd::Idle).expect("the answer is released");
+        assert_eq!((excerpt.as_str(), turns), ("second", 2));
+        assert_eq!(gate.held(), None, "a released gate holds nothing");
+        assert_eq!(gate.turns(), 0, "a released gate counts nothing");
+    }
+
+    /// The gate and the alarm together: a turn that the gate deferred is
+    /// counted when the alarm rings.
+    #[test]
+    fn a_deferred_turn_is_counted_when_the_alarm_rings() {
+        let mut gate = AlarmGate::default();
+        gate.hold("first".to_owned());
+        gate.hold("second".to_owned());
+        assert_eq!(gate.release(TurnEnd::SubagentsPending(1)), None);
+
+        let (excerpt, turns) = gate.release(TurnEnd::Idle).expect("the answer is released");
+
+        let mut episode = AlarmEpisode::new();
+        let started = episode.fire(Some("Session".to_owned()), excerpt, turns);
+
+        assert!(started);
+        assert_eq!(episode.excerpt(), "second");
+        assert_eq!(episode.turns(), 2, "the deferred turn is counted");
     }
 
     #[test]
