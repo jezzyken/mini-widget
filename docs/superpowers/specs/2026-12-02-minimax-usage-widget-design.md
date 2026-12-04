@@ -542,6 +542,11 @@ turn that is deferred by a pending record is still a turn that finished, and it
 is counted when the gate is finally released. The count is drained at the
 release and handed to the alarm, which adds it to the episode's total.
 
+**Dismissing the alarm clears the episode, not the gate.** Acknowledging the
+alarm empties the episode's own count, but a turn the gate is still holding
+stays counted: it is handed to the next release and counted in the next
+episode.
+
 The gate releases on **any** idle turn-end record, not on a record paired with
 the completion it held. This is deliberate: the harness's counter says whether
 *something* is still running, not which turn is waiting for it, and the

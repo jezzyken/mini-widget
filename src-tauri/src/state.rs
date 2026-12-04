@@ -963,6 +963,90 @@ mod tests {
         assert!(app.alarm.lock().unwrap().is_ringing());
     }
 
+    /// The count of finished turns reaches the card: the view reports how
+    /// many turns finished, not a constant.
+    #[test]
+    fn the_view_reports_the_number_of_turns_that_finished() {
+        let app = app_with(Settings::default(), Some("sk-test"));
+        {
+            let mut watch = app.watch.lock().unwrap();
+            watch.session_id = Some("e7bf25f2".to_string());
+            watch.state = WatchState::Watching;
+            watch.armed = true;
+        }
+
+        let fired = app.fire_alarm(
+            Some("e7bf25f2"),
+            Some("Fix the build".to_string()),
+            "it compiles now".to_string(),
+            3,
+            Instant::now(),
+        );
+
+        assert!(fired);
+        let view = app.build_view(Instant::now());
+        let alarm = view.alarm.as_ref().expect("the alarm should be shown");
+        assert_eq!(alarm.turns, 3, "the card reports the turns that finished");
+    }
+
+    /// A turn that finished before the user dismissed the alarm is still a
+    /// finished turn: dismissing the alarm clears the episode, not the turn.
+    #[test]
+    fn a_deferred_turn_is_counted_in_the_next_episode() {
+        let app = app_with(Settings::default(), Some("sk-test"));
+        {
+            let mut watch = app.watch.lock().unwrap();
+            watch.session_id = Some("e7bf25f2".to_string());
+            watch.state = WatchState::Watching;
+            watch.armed = true;
+        }
+
+        // The alarm rings for an earlier turn.
+        assert!(app.fire_alarm(
+            Some("e7bf25f2"),
+            Some("Fix the build".to_string()),
+            "it compiles now".to_string(),
+            1,
+            Instant::now(),
+        ));
+
+        // A turn finishes while a background subagent is still running, so
+        // the gate holds it back.
+        app.watch.lock().unwrap().gate.hold("still working".to_string());
+
+        // The user dismisses the alarm.
+        app.alarm.lock().unwrap().acknowledge();
+        assert_eq!(
+            app.alarm.lock().unwrap().turns(),
+            0,
+            "the episode is empty again"
+        );
+
+        // The session goes idle and the held turn is released.
+        let released = {
+            let mut watch = app.watch.lock().unwrap();
+            watch.gate.release(session::TurnEnd::Idle)
+        };
+        let (excerpt, turns) = released.expect("the held turn is released");
+        assert_eq!(turns, 1, "the dismissal did not swallow the turn");
+
+        // The next episode counts the turn that finished.
+        assert!(app.fire_alarm(
+            Some("e7bf25f2"),
+            Some("Fix the build".to_string()),
+            excerpt,
+            turns,
+            Instant::now(),
+        ));
+
+        let view = app.build_view(Instant::now());
+        let alarm = view.alarm.as_ref().expect("the alarm should be shown");
+        assert_eq!(
+            alarm.turns, 1,
+            "the deferred turn is counted in the next episode"
+        );
+    }
+
     #[test]
     fn a_completion_of_a_session_that_was_unwatched_does_not_ring_the_alarm() {
         let app = app_with(Settings::default(), Some("sk-test"));

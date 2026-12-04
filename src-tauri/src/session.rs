@@ -68,6 +68,22 @@ pub struct Completion {
     pub excerpt: String,
 }
 
+/// Whether a record belongs to a background agent rather than to the
+/// watched session.
+///
+/// The field is absent from the session's own records — a real turn-end
+/// record does not carry it — so an absent field is not a sidechain. A field
+/// that is present but is not an explicit `false` counts as a sidechain: a
+/// value that cannot be read as a boolean is never read as "not a
+/// sidechain", so a malformed record fails safe and never ends the
+/// session's turn or rings the alarm.
+fn is_sidechain(value: &serde_json::Value) -> bool {
+    match value.get("isSidechain") {
+        Some(field) => field != &serde_json::Value::Bool(false),
+        None => false,
+    }
+}
+
 /// Decides whether a transcript line means the agent has finished its turn.
 ///
 /// A line is a completion only when it is an assistant entry that is not a
@@ -82,11 +98,7 @@ pub fn completion_from_line(line: &str) -> Option<Completion> {
         return None;
     }
 
-    if value
-        .get("isSidechain")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
-    {
+    if is_sidechain(&value) {
         return None;
     }
 
@@ -149,11 +161,7 @@ pub fn turn_end_from_line(line: &str) -> Option<TurnEnd> {
         return None;
     }
 
-    if value
-        .get("isSidechain")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
-    {
+    if is_sidechain(&value) {
         return None;
     }
 
@@ -1511,5 +1519,88 @@ mod tests {
             turn_end_from_line(&line).is_none(),
             "a sidechain record must never end the session's turn"
         );
+    }
+
+    /// A turn-end record that carries the given `isSidechain` value.
+    fn turn_end_line_with_sidechain(sidechain: &str) -> String {
+        format!(
+            r#"{{"type":"system","subtype":"turn_duration","isSidechain":{sidechain},"durationMs":12345,"messageCount":7}}"#
+        )
+    }
+
+    /// An assistant line that ends its turn with a text block and carries the
+    /// given `isSidechain` value.
+    fn end_turn_with_text_and_sidechain(text: &str, sidechain: &str) -> String {
+        format!(
+            r#"{{"type":"assistant","isSidechain":{sidechain},"message":{{"stop_reason":"end_turn","model":"claude-x","content":[{{"type":"text","text":{}}}]}}}}"#,
+            quoted(text)
+        )
+    }
+
+    #[test]
+    fn an_absent_sidechain_field_is_the_session_own_turn_end() {
+        let line = turn_end_line(None);
+
+        assert!(!line.contains("isSidechain"));
+        assert_eq!(
+            turn_end_from_line(&line),
+            Some(TurnEnd::Idle),
+            "a missing isSidechain means the record is the session's own turn end"
+        );
+    }
+
+    #[test]
+    fn a_false_sidechain_field_is_the_session_own_turn_end() {
+        let line = turn_end_line_with_sidechain("false");
+
+        assert_eq!(
+            turn_end_from_line(&line),
+            Some(TurnEnd::Idle),
+            "an explicit false means the record is the session's own turn end"
+        );
+    }
+
+    #[test]
+    fn a_true_sidechain_field_is_not_a_turn_end() {
+        let line = turn_end_line_with_sidechain("true");
+
+        assert!(
+            turn_end_from_line(&line).is_none(),
+            "a sidechain record must never end the session's turn"
+        );
+    }
+
+    #[test]
+    fn a_non_boolean_sidechain_field_is_not_a_turn_end() {
+        for value in ["\"true\"", "1", "null"] {
+            let line = turn_end_line_with_sidechain(value);
+
+            assert!(
+                turn_end_from_line(&line).is_none(),
+                "a sidechain field that cannot be read as a boolean must never end the session's turn: {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_false_sidechain_field_is_a_completion() {
+        let line = end_turn_with_text_and_sidechain("Done.", "false");
+
+        assert!(
+            completion_from_line(&line).is_some(),
+            "an explicit false means the entry is not a sidechain"
+        );
+    }
+
+    #[test]
+    fn a_non_boolean_sidechain_field_is_not_a_completion() {
+        for value in ["\"true\"", "1", "null"] {
+            let line = end_turn_with_text_and_sidechain("Done.", value);
+
+            assert!(
+                completion_from_line(&line).is_none(),
+                "a sidechain field that cannot be read as a boolean must never be a completion: {value}"
+            );
+        }
     }
 }

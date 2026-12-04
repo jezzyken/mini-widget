@@ -1054,6 +1054,7 @@ mod tests {
         let mut watch = WatchRuntime::new();
         watch.gate.hold("Done.".to_string());
         assert_eq!(watch.gate.held(), Some("Done."));
+        assert_eq!(watch.gate.turns(), 1, "the held turn is counted");
 
         arm_watch(
             &mut watch,
@@ -1063,6 +1064,11 @@ mod tests {
         );
 
         assert_eq!(watch.gate.held(), None);
+        assert_eq!(
+            watch.gate.turns(),
+            0,
+            "the discarded turn is not counted either"
+        );
         assert_eq!(
             watch.gate.release(TurnEnd::Idle),
             None,

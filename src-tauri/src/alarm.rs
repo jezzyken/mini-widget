@@ -368,10 +368,25 @@ impl Default for AlarmEpisode {
 /// finally rings.
 #[derive(Debug, Default)]
 pub struct AlarmGate {
-    /// How many turns have finished since the gate was last drained.
-    turns: u32,
+    /// The answer that is waiting for the session to go idle, together with
+    /// the number of turns that finished since the gate was last drained.
+    ///
+    /// The two live in one value, so they cannot come apart: a gate that
+    /// holds an answer always holds the count of the turns that produced it,
+    /// and a release hands over both or neither.
+    held: Option<Held>,
+}
+
+/// A held answer and the count of the turns that finished while it waited.
+#[derive(Debug)]
+struct Held {
     /// The answer that is waiting for the session to go idle.
-    latest: Option<String>,
+    excerpt: String,
+    /// How many turns have finished since the gate was last drained.
+    ///
+    /// A held answer always counts at least one turn: it is the answer to a
+    /// turn that finished.
+    turns: u32,
 }
 
 impl AlarmGate {
@@ -381,8 +396,18 @@ impl AlarmGate {
     /// newer answer takes the place of an older one. The turn is counted as
     /// it is held: a deferral must not lose a turn.
     pub fn hold(&mut self, excerpt: String) {
-        self.turns += 1;
-        self.latest = Some(excerpt);
+        match &mut self.held {
+            Some(held) => {
+                held.turns += 1;
+                held.excerpt = excerpt;
+            }
+            None => {
+                self.held = Some(Held {
+                    excerpt,
+                    turns: 1,
+                });
+            }
+        }
     }
 
     /// Releases the held answer when the turn end says the session is idle.
@@ -396,10 +421,10 @@ impl AlarmGate {
     pub fn release(&mut self, end: TurnEnd) -> Option<(String, u32)> {
         match end {
             TurnEnd::Idle => {
-                let excerpt = self.latest.take()?;
-                let turns = self.turns.max(1);
-                self.turns = 0;
-                Some((excerpt, turns))
+                // The answer and the count are one value: the gate hands
+                // over both, or neither.
+                let held = self.held.take()?;
+                Some((held.excerpt, held.turns))
             }
             TurnEnd::SubagentsPending(_) => None,
         }
@@ -407,12 +432,12 @@ impl AlarmGate {
 
     /// The answer that is being held, if any.
     pub fn held(&self) -> Option<&str> {
-        self.latest.as_deref()
+        self.held.as_ref().map(|held| held.excerpt.as_str())
     }
 
     /// How many turns have finished since the gate was last drained.
     pub fn turns(&self) -> u32 {
-        self.turns
+        self.held.as_ref().map_or(0, |held| held.turns)
     }
 }
 
@@ -719,6 +744,37 @@ mod tests {
             gate.release(TurnEnd::Idle),
             Some(("Done.".to_string(), 1))
         );
+    }
+
+    /// The held answer and the turn count are one thing: they are held
+    /// together, they are released together, and neither is left behind.
+    #[test]
+    fn the_answer_and_the_count_move_together() {
+        let mut gate = AlarmGate::default();
+
+        assert_eq!(gate.held(), None, "an empty gate holds nothing");
+        assert_eq!(gate.turns(), 0, "an empty gate counts nothing");
+
+        gate.hold("first".to_owned());
+        assert_eq!(gate.held(), Some("first"));
+        assert_eq!(gate.turns(), 1, "a held answer always counts its turn");
+
+        // A newer answer takes the place of the older one, and the count
+        // grows with it.
+        gate.hold("second".to_owned());
+        assert_eq!(gate.held(), Some("second"));
+        assert_eq!(gate.turns(), 2, "the second turn is counted as well");
+
+        // A pending turn end holds both.
+        assert_eq!(gate.release(TurnEnd::SubagentsPending(1)), None);
+        assert_eq!(gate.held(), Some("second"), "the answer is still held");
+        assert_eq!(gate.turns(), 2, "the count is still held");
+
+        // The release hands over both, and leaves neither behind.
+        let (excerpt, turns) = gate.release(TurnEnd::Idle).expect("the answer is released");
+        assert_eq!((excerpt.as_str(), turns), ("second", 2));
+        assert_eq!(gate.held(), None, "a released gate holds nothing");
+        assert_eq!(gate.turns(), 0, "a released gate counts nothing");
     }
 
     /// The gate and the alarm together: a turn that the gate deferred is
