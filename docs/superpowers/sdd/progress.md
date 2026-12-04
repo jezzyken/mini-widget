@@ -2281,3 +2281,16 @@ the widget was restarted on the real session.
 
 **Still owed from the human:** whether the chime was audible, and whether a
 toast was seen. Both are the only unverified parts of the alarm.
+
+### R60 — the NSIS installer was rebuilt and installed; the app is the shipped build
+
+- The first rebuild attempt was killed by the system for memory: `link.exe` failed with exit code `0xc0000142` (DLL init failed) while linking the final binary, because only 0.89 GB of RAM was free. The dependency crates had already compiled, so the retry only had to relink and bundle.
+- The retry ran with `CARGO_BUILD_JOBS=1` and succeeded. **`src-tauri/target/release/bundle/nsis/MiniMax Usage Widget_0.1.0_x64-setup.exe` (1.42 MiB)** — the NSIS bundle step ran `makensis` directly against the cached plugin through the junction, so the "Access is denied" download never happened. The only bundler warning is `6040: LangString "choowHowToInstall" is not set` (a typo in Tauri's own English template).
+- The installer was run silently (`/S`, exit 0, per-user, no elevation). The installed `minimax-usage-widget.exe` is now 4 135 424 bytes dated 08:42 — the shipped build, not a hand-copied one — and `uninstall.exe` was refreshed at 08:43.
+- Launched from the Start-menu shortcut (`MiniMax Usage Widget.lnk`), so the AppUserModelID is registered for the toast. PID 64504, window title "MiniMax Usage".
+- **Verified on the freshly installed build** with `docs/superpowers/sdd/probe_installed.py` and `capture_card.py`:
+  - outer rect (1515, 30)-(1890, 310) = 375×280 physical = 300×224 logical at 125% scale; the work area is 1920×1080, so the card sits 30 physical px (= 24 logical) from the right edge and 30 from the top — the spec's top-right placement with its 24 px inset.
+  - exstyle `0x00000198` = `WS_EX_TOPMOST` + `WS_EX_TOOLWINDOW` set, `WS_EX_APPWINDOW` clear — always-on-top, and no taskbar button.
+  - the live MiniMax API reported `current_interval_remaining_percent: 98` (resets in 4h 53m) and `current_weekly_remaining_percent: 86` (resets in 6d 12h), and the card rendered exactly that: the 5-HOUR row at 98% with "resets in 4h 53m" and the WEEKLY row at 86% with "resets in 6d 12h", both bars green, the LIVE indicator green, the watch row showing "e7bf25f2 · listening  MiniMax usage widget".
+  - `docs/superpowers/sdd/installed-card.png` is the capture.
+- The MSI remains un-installable without elevation (error 1925), so the NSIS installer is the deliverable.
