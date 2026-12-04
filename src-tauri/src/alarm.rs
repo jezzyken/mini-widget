@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::session::TurnEnd;
+
 /// How long the alarm waits before chiming again.
 pub const REPEAT_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -346,6 +348,43 @@ impl Default for AlarmEpisode {
     }
 }
 
+/// Holds a finished turn's answer until the session is known to be idle.
+///
+/// A turn that ends while a background subagent is still running is not the
+/// end of the session: the answer is remembered here and released only when
+/// a turn end reports that nothing is pending.
+#[derive(Debug, Default)]
+pub struct AlarmGate {
+    /// The answer that is waiting for the session to go idle.
+    held: Option<String>,
+}
+
+impl AlarmGate {
+    /// Remembers an answer, replacing any earlier held one.
+    ///
+    /// The last answer of a session is the one the user is waiting for, so a
+    /// newer answer takes the place of an older one.
+    pub fn hold(&mut self, excerpt: String) {
+        self.held = Some(excerpt);
+    }
+
+    /// Releases the held answer when the turn end says the session is idle.
+    ///
+    /// A turn end that still has subagents running keeps holding: the answer
+    /// waits for the turn end that finds nothing pending.
+    pub fn release(&mut self, end: TurnEnd) -> Option<String> {
+        match end {
+            TurnEnd::Idle => self.held.take(),
+            TurnEnd::SubagentsPending(_) => None,
+        }
+    }
+
+    /// The answer that is being held, if any.
+    pub fn held(&self) -> Option<&str> {
+        self.held.as_deref()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,6 +497,66 @@ mod tests {
         assert!(episode.excerpt().is_empty());
         assert_eq!(episode.title(), None);
         assert!(!episode.due(Instant::now()));
+    }
+
+    #[test]
+    fn an_idle_turn_end_releases_the_held_answer() {
+        let mut gate = AlarmGate::default();
+
+        gate.hold("Done.".to_owned());
+
+        assert_eq!(gate.release(TurnEnd::Idle), Some("Done.".to_string()));
+    }
+
+    #[test]
+    fn a_turn_end_with_pending_subagents_keeps_holding() {
+        let mut gate = AlarmGate::default();
+
+        gate.hold("Done.".to_owned());
+
+        assert_eq!(gate.release(TurnEnd::SubagentsPending(1)), None);
+        assert_eq!(gate.held(), Some("Done."));
+    }
+
+    #[test]
+    fn a_second_turn_end_with_pending_subagents_still_holds() {
+        let mut gate = AlarmGate::default();
+
+        gate.hold("Done.".to_owned());
+        gate.release(TurnEnd::SubagentsPending(1));
+        gate.release(TurnEnd::SubagentsPending(2));
+
+        assert_eq!(gate.held(), Some("Done."));
+    }
+
+    #[test]
+    fn nothing_is_released_when_nothing_was_held() {
+        let mut gate = AlarmGate::default();
+
+        assert_eq!(gate.release(TurnEnd::Idle), None);
+        assert_eq!(gate.held(), None);
+    }
+
+    #[test]
+    fn a_new_answer_replaces_the_held_one() {
+        let mut gate = AlarmGate::default();
+
+        gate.hold("first".to_owned());
+        gate.hold("second".to_owned());
+
+        assert_eq!(gate.held(), Some("second"));
+        assert_eq!(gate.release(TurnEnd::Idle), Some("second".to_string()));
+    }
+
+    #[test]
+    fn the_gate_is_empty_after_a_release() {
+        let mut gate = AlarmGate::default();
+
+        gate.hold("Done.".to_owned());
+        gate.release(TurnEnd::Idle);
+
+        assert_eq!(gate.held(), None);
+        assert_eq!(gate.release(TurnEnd::Idle), None);
     }
 
     #[test]

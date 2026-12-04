@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::alarm::AlarmEpisode;
+use crate::alarm::{AlarmEpisode, AlarmGate};
 use crate::key;
 use crate::quota::{Quota, QuotaWindow};
 use crate::session::{self, Tailer};
@@ -306,6 +306,12 @@ pub struct WatchRuntime {
     pub armed: bool,
     /// How many consecutive polls have not found the transcript.
     pub missing_polls: u32,
+    /// The gate that holds a finished turn's answer until the session is
+    /// idle.
+    ///
+    /// The gate belongs to the watched session, so a completion held for one
+    /// session can never be released by another session's turn end.
+    pub gate: AlarmGate,
 }
 
 impl WatchRuntime {
@@ -318,6 +324,7 @@ impl WatchRuntime {
             title: None,
             armed: false,
             missing_polls: 0,
+            gate: AlarmGate::default(),
         }
     }
 }

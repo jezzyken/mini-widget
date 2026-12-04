@@ -10,6 +10,13 @@
 //!
 //! A background agent that finishes writes into the same transcript, but it
 //! is not the session's own turn, and it must never ring the alarm.
+//!
+//! A turn does not end where the answer ends: Claude Code writes a `system`
+//! record with the subtype `turn_duration` right after a turn is over. That
+//! record carries `pendingBackgroundAgentCount`, the number of background
+//! subagents that were still running when the turn ended. The harness omits
+//! the field entirely when nothing is pending — it never writes a `0` — so an
+//! absent field is what says that the session is idle.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -104,6 +111,52 @@ pub fn completion_from_line(line: &str) -> Option<Completion> {
     Some(Completion {
         excerpt: excerpt_of(text),
     })
+}
+
+/// What Claude Code recorded when a turn ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnEnd {
+    /// The turn ended and no background subagent was still running.
+    Idle,
+    /// The turn ended with this many background subagents still running.
+    SubagentsPending(u32),
+}
+
+/// Decides whether a transcript line records the end of a turn.
+///
+/// Claude Code writes a `system` record with the subtype `turn_duration`
+/// right after a turn is over. The record carries the number of background
+/// subagents that were still running at that moment, and the harness omits
+/// the field entirely when nothing was pending.
+///
+/// A count that cannot be read is never read as "idle": a malformed count is
+/// treated as one pending subagent, so the alarm waits rather than ringing
+/// on work that is still going on.
+pub fn turn_end_from_line(line: &str) -> Option<TurnEnd> {
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+
+    if value.get("type").and_then(serde_json::Value::as_str) != Some("system") {
+        return None;
+    }
+
+    if value.get("subtype").and_then(serde_json::Value::as_str) != Some("turn_duration") {
+        return None;
+    }
+
+    let count = match value.get("pendingBackgroundAgentCount") {
+        // The harness leaves the field out when nothing is pending.
+        None => return Some(TurnEnd::Idle),
+        Some(count) => count,
+    };
+
+    match count.as_u64() {
+        Some(0) => Some(TurnEnd::Idle),
+        Some(pending) => {
+            let pending = u32::try_from(pending).unwrap_or(u32::MAX);
+            Some(TurnEnd::SubagentsPending(pending))
+        }
+        None => Some(TurnEnd::SubagentsPending(1)),
+    }
 }
 
 /// Reads the title Claude Code attaches to a session.
@@ -1345,5 +1398,80 @@ mod tests {
             parses,
             "an unchanged buffer must not be parsed again"
         );
+    }
+
+    /// Builds a `system` / `turn_duration` line.
+    ///
+    /// The pending-count field is left out entirely when `count` is `None`,
+    /// which is how the harness writes the record when nothing is pending.
+    fn turn_end_line(count: Option<&str>) -> String {
+        match count {
+            Some(count) => format!(
+                r#"{{"type":"system","subtype":"turn_duration","durationMs":12345,"messageCount":7,"pendingBackgroundAgentCount":{count}}}"#
+            ),
+            None => {
+                r#"{"type":"system","subtype":"turn_duration","durationMs":12345,"messageCount":7}"#
+                    .to_string()
+            }
+        }
+    }
+
+    #[test]
+    fn turn_end_reports_the_pending_subagent_count() {
+        let line = turn_end_line(Some("2"));
+
+        let end = turn_end_from_line(&line).expect("a turn_duration record is a turn end");
+
+        assert_eq!(end, TurnEnd::SubagentsPending(2));
+    }
+
+    #[test]
+    fn an_absent_count_means_the_session_is_idle() {
+        let line = turn_end_line(None);
+
+        let end = turn_end_from_line(&line).expect("a turn_duration record is a turn end");
+
+        assert_eq!(end, TurnEnd::Idle);
+    }
+
+    #[test]
+    fn a_zero_count_means_the_session_is_idle() {
+        let line = turn_end_line(Some("0"));
+
+        let end = turn_end_from_line(&line).expect("a turn_duration record is a turn end");
+
+        assert_eq!(end, TurnEnd::Idle);
+    }
+
+    #[test]
+    fn a_malformed_count_is_not_idle() {
+        let line = turn_end_line(Some("\"two\""));
+
+        let end = turn_end_from_line(&line).expect("a turn_duration record is a turn end");
+
+        assert_eq!(
+            end,
+            TurnEnd::SubagentsPending(1),
+            "a count that cannot be read must never be read as idle"
+        );
+    }
+
+    #[test]
+    fn an_assistant_line_is_not_a_turn_end() {
+        let line = end_turn_with_text("Done.");
+
+        assert!(turn_end_from_line(&line).is_none());
+    }
+
+    #[test]
+    fn a_system_line_that_is_not_a_turn_duration_is_not_a_turn_end() {
+        let line = r#"{"type":"system","subtype":"compact_boundary","durationMs":1}"#.to_string();
+
+        assert!(turn_end_from_line(&line).is_none());
+    }
+
+    #[test]
+    fn a_malformed_line_is_not_a_turn_end() {
+        assert!(turn_end_from_line("not json at all").is_none());
     }
 }

@@ -271,6 +271,13 @@ fn start_watch(state: &AppState, session_id: &str) -> Result<(), String> {
 
     {
         let mut watch = state.watch.lock().unwrap();
+        // The gate belongs to the watch, and a watch starts empty. The
+        // tailer arms at the end of the transcript, so the turns that
+        // finished before the watch started are never replayed: an answer
+        // that is still waiting for its background agent goes with the
+        // rest of that history, and an answer held for another session is
+        // never released by this one's turn end.
+        watch.gate = alarm::AlarmGate::default();
         watch.session_id = Some(id.to_string());
         watch.tailer = Some(session::Tailer::new(path));
         watch.title = title;
@@ -464,8 +471,21 @@ fn spawn_watch_loop(app: AppHandle) {
                                 }
 
                                 if let Some(completion) = session::completion_from_line(line) {
-                                    completions.push((watch.title.clone(), completion.excerpt));
+                                    // The answer is held, not rung: a turn that
+                                    // ends while a background subagent is
+                                    // still running is not the end of the
+                                    // session.
+                                    watch.gate.hold(completion.excerpt);
                                     changed = true;
+                                }
+
+                                if let Some(end) = session::turn_end_from_line(line) {
+                                    // The turn end releases the held answer,
+                                    // and only then does the alarm ring.
+                                    if let Some(excerpt) = watch.gate.release(end) {
+                                        completions.push((watch.title.clone(), excerpt));
+                                        changed = true;
+                                    }
                                 }
                             }
                         }
