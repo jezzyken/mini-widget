@@ -421,6 +421,10 @@ impl AppState {
 
     /// Fires the alarm for a turn that finished.
     ///
+    /// `turns` is how many turns finished since the last release. The gate
+    /// counts the turns it defers, so a turn that waited for the session to
+    /// go idle is still counted when the alarm rings.
+    ///
     /// The watch is re-checked while the alarm is locked, so that the alarm
     /// is never fired for a session that the user un-watched in the
     /// meantime: the completions of such a session are dropped instead.
@@ -432,6 +436,7 @@ impl AppState {
         session_id: Option<&str>,
         title: Option<String>,
         excerpt: String,
+        turns: u32,
         now: Instant,
     ) -> bool {
         let mut alarm = self.alarm.lock().unwrap();
@@ -440,7 +445,7 @@ impl AppState {
             return false;
         }
 
-        let fired = alarm.fire(title, excerpt);
+        let fired = alarm.fire(title, excerpt, turns);
         if fired {
             // The chime that the watch loop plays is this episode's first
             // chime, so the thirty second grid starts here rather than with
@@ -821,6 +826,7 @@ mod tests {
         app.alarm.lock().unwrap().fire(
             Some("Fix the build".to_string()),
             "it compiles now".to_string(),
+            1,
         );
 
         let view = app.build_view(Instant::now());
@@ -949,6 +955,7 @@ mod tests {
             Some("e7bf25f2"),
             Some("Fix the build".to_string()),
             "it compiles now".to_string(),
+            1,
             Instant::now(),
         );
 
@@ -978,6 +985,7 @@ mod tests {
             Some("e7bf25f2"),
             Some("Fix the build".to_string()),
             "it compiles now".to_string(),
+            1,
             Instant::now(),
         );
 
@@ -999,6 +1007,7 @@ mod tests {
             Some("aaaaaaaa-dc2b-494a-b1ce-329474f6c67a"),
             Some("Fix the build".to_string()),
             "it compiles now".to_string(),
+            1,
             Instant::now(),
         );
 
@@ -1021,6 +1030,7 @@ mod tests {
             Some("e7bf25f2"),
             Some("Fix the build".to_string()),
             "it compiles now".to_string(),
+            1,
             Instant::now(),
         ));
     }

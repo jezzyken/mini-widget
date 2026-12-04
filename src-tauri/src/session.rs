@@ -129,6 +129,12 @@ pub enum TurnEnd {
 /// subagents that were still running at that moment, and the harness omits
 /// the field entirely when nothing was pending.
 ///
+/// A record of a sidechain is not a turn end: it belongs to a background
+/// agent, not to the watched session.
+///
+/// The count is read as a number and rounded, so a count written as `2.0` is
+/// the number it says it is.
+///
 /// A count that cannot be read is never read as "idle": a malformed count is
 /// treated as one pending subagent, so the alarm waits rather than ringing
 /// on work that is still going on.
@@ -143,19 +149,30 @@ pub fn turn_end_from_line(line: &str) -> Option<TurnEnd> {
         return None;
     }
 
+    if value
+        .get("isSidechain")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+    {
+        return None;
+    }
+
     let count = match value.get("pendingBackgroundAgentCount") {
         // The harness leaves the field out when nothing is pending.
         None => return Some(TurnEnd::Idle),
         Some(count) => count,
     };
 
-    match count.as_u64() {
-        Some(0) => Some(TurnEnd::Idle),
-        Some(pending) => {
-            let pending = u32::try_from(pending).unwrap_or(u32::MAX);
-            Some(TurnEnd::SubagentsPending(pending))
+    match count.as_f64() {
+        // A count of zero says the same thing as an absent count.
+        Some(pending) if pending == 0.0 => Some(TurnEnd::Idle),
+        Some(pending) if pending > 0.0 => {
+            let pending = pending.round().max(1.0);
+            Some(TurnEnd::SubagentsPending(pending.min(u32::MAX as f64) as u32))
         }
-        None => Some(TurnEnd::SubagentsPending(1)),
+        // A count that cannot be read, or that is negative, is never read as
+        // idle: it is one pending subagent, so the alarm waits.
+        _ => Some(TurnEnd::SubagentsPending(1)),
     }
 }
 
@@ -1473,5 +1490,26 @@ mod tests {
     #[test]
     fn a_malformed_line_is_not_a_turn_end() {
         assert!(turn_end_from_line("not json at all").is_none());
+    }
+
+    /// A count written as a float is the number it says it is.
+    #[test]
+    fn a_float_count_is_read_as_the_number_it_is() {
+        let line = turn_end_line(Some("2.0"));
+
+        let end = turn_end_from_line(&line).expect("a turn_duration record is a turn end");
+
+        assert_eq!(end, TurnEnd::SubagentsPending(2));
+    }
+
+    /// A sidechain record belongs to a background agent, not to the session.
+    #[test]
+    fn a_sidechain_turn_end_is_not_a_turn_end() {
+        let line = r#"{"type":"system","subtype":"turn_duration","isSidechain":true,"durationMs":12345,"messageCount":7}"#.to_string();
+
+        assert!(
+            turn_end_from_line(&line).is_none(),
+            "a sidechain record must never end the session's turn"
+        );
     }
 }

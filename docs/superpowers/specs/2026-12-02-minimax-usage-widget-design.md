@@ -511,7 +511,7 @@ So the gate is:
 | The turn-end record says | The alarm |
 |---|---|
 | `pendingBackgroundAgentCount` is absent, or `0` | **released** — the session is idle |
-| `pendingBackgroundAgentCount` is `2` | **held** — two subagents are still running |
+| `pendingBackgroundAgentCount` is `2` | **held** — two subagents are still running; the finished turn is still **counted** |
 | `pendingBackgroundAgentCount` is present but not a number | **held** — a malformed count is never read as "idle" |
 
 The harness's counter is the authority. The widget does **not** re-implement the
@@ -533,6 +533,27 @@ The gate holds the **latest** completion's excerpt, so when the alarm finally
 rings it reports the session's final answer rather than an earlier "I will wait
 for…" message. It is **per watched session**: a completion held for one session
 can never be released by another session's turn-end record.
+
+**The gate also counts the turns it holds.** A turn that finishes while a
+background agent is still running is a **finished turn**: it is held, it is
+counted, and it is only the *alarm* that waits. The count therefore starts at
+the first turn the gate **holds**, not at the moment the alarm first rings — a
+turn that is deferred by a pending record is still a turn that finished, and it
+is counted when the gate is finally released. The count is drained at the
+release and handed to the alarm, which adds it to the episode's total.
+
+The gate releases on **any** idle turn-end record, not on a record paired with
+the completion it held. This is deliberate: the harness's counter says whether
+*something* is still running, not which turn is waiting for it, and the
+transcripts show that a pending record is followed by an idle record once the
+background work is done. Pairing a completion with its own turn-end record
+would add no accuracy and would risk holding the alarm forever when the pair
+never arrives.
+
+**Re-watching a session discards a held answer.** The gate belongs to the watch
+and a watch starts empty, and the tailer arms at the end of the transcript: the
+turn-end record that would have released the held answer has already been read
+and can never be read again. That turn therefore never rings the alarm.
 
 **Background shell commands do not hold the alarm.** The harness's counter
 deliberately does not count them, so a long-running build does not delay the
@@ -610,8 +631,11 @@ restarted (the next chime still comes at the next 30-second boundary, so the
 alarm stays urgent rather than being pushed out by continued activity), the toast
 is **not** shown again (a toast every 30 seconds would be noise), and the card
 shows the **count** of turns that have finished in this episode —
-`🔔 ALARM — 2 turns finished`. Acknowledging clears the alarm and the count
-together.
+`🔔 ALARM — 2 turns finished`. The count is the number of **finished turns**,
+and a turn that the gate held counts the moment it finishes, not the moment the
+alarm rings: a turn deferred by a pending background agent is already a finished
+turn, so it is in the count even though the alarm waited for it. Acknowledging
+clears the alarm and the count together.
 
 **Acknowledgement.** Any of these stops the alarm and returns the card to its
 normal state:
