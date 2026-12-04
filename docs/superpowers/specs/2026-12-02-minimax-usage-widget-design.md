@@ -51,8 +51,9 @@ parsing. The widget is a poll of one endpoint plus a small UI.
 - **Manual start/stop of the usage monitor**, on by default, with a persisted
   setting controlling whether it auto-starts on launch (§6).
 - **Watch a chosen Claude Code session** and **raise an audible alarm when that
-  session's agent finishes a turn**, so a long task completing is noticed from
-  across the room without checking the console (§6).
+  session goes idle** — its agent has finished a turn *and* nothing is still
+  running in the background — so a long task completing is noticed from across
+  the room without checking the console (§6).
 
 ### Non-goals
 - Not a general MiniMax console. No model picker, no account management, no
@@ -74,6 +75,9 @@ parsing. The widget is a poll of one endpoint plus a small UI.
   percentage is the last value the server returned, unchanged — see §6.
 - **Must not** fire the session alarm on a false positive. A finished subagent, a
   truncated response, or a synthetic local message must never trigger it — see §6.
+- **Must not** fire the session alarm while the session is still working. A turn
+  that ends while a background agent is still running is **not** the end of the
+  session's work, so the alarm is held until the session is idle — see §6.
 
 ---
 
@@ -478,6 +482,62 @@ rejected as a trigger because its count does not match the `end_turn` count
 Each completion is processed exactly once because it is read from a byte offset
 that only moves forward.
 
+#### The idle gate
+
+**A completion is not an alarm. A completion is a HELD ANSWER, released only when
+the session is idle.**
+
+The completion trigger above fires at the end of every turn, and a turn can end
+while a background agent is still running. Measured over 144 transcripts on this
+machine, **125 of 618 real turn ends (20%) had a background agent still
+running** — firing at the turn end would ring the alarm a fifth of the time
+while the work was still in progress.
+
+Claude Code writes the counter the user sees — the harness's own
+`Waiting for 1 background agent to finish` — into the transcript. Immediately
+after each finished turn it appends a `system` / `turn_duration` record:
+
+```json
+{"type":"system","subtype":"turn_duration","durationMs":12345,"messageCount":7,
+ "pendingBackgroundAgentCount":2}
+```
+
+**`pendingBackgroundAgentCount` is ABSENT when nothing is pending. It is never
+`0`.** The field sits at the top level of the record, beside `type` and
+`subtype`.
+
+So the gate is:
+
+| The turn-end record says | The alarm |
+|---|---|
+| `pendingBackgroundAgentCount` is absent, or `0` | **released** — the session is idle |
+| `pendingBackgroundAgentCount` is `2` | **held** — two subagents are still running |
+| `pendingBackgroundAgentCount` is present but not a number | **held** — a malformed count is never read as "idle" |
+
+The harness's counter is the authority. The widget does **not** re-implement the
+count: tracking the agents itself is unreliable — 15 of 121 background-command
+launches never produce a matching notification, and 129 notifications arrive for
+commands launched elsewhere — and a self-computed count risks never releasing
+the alarm at all.
+
+Measured consequences, over 103 sessions that carry turn-end records: 140 turn
+ends reported a pending agent, and **129 of them (92%) are eventually followed
+by a turn-end record with the field absent** — that is the release point. The
+remaining 8% are sessions whose transcript simply stops while an agent was
+outstanding (the session was closed or abandoned); there, silence is the right
+outcome, so there is no timeout fallback. A timeout would ring the alarm during
+a genuinely long-running agent, which is exactly what this gate exists to
+prevent.
+
+The gate holds the **latest** completion's excerpt, so when the alarm finally
+rings it reports the session's final answer rather than an earlier "I will wait
+for…" message. It is **per watched session**: a completion held for one session
+can never be released by another session's turn-end record.
+
+**Background shell commands do not hold the alarm.** The harness's counter
+deliberately does not count them, so a long-running build does not delay the
+notification — by the user's explicit decision.
+
 **This is not a Claude Code hook.** Claude Code supports a `Stop` hook, but the
 user's `~/.claude/settings.json` has no `Stop` hook and adding one would mean
 editing their global Claude configuration. Tailing the transcript is read-only
@@ -485,7 +545,8 @@ and touches nothing.
 
 ### The alarm
 
-When a completion is detected, the widget raises an alarm on **two channels**.
+When a held completion is **released** — that is, when the session is idle (§6)
+— the widget raises an alarm on **two channels**.
 
 **Channel 1 — the chime (primary).** A short, synthesised WAV is played through
 the Windows `PlaySoundW` API:
@@ -964,6 +1025,13 @@ Tray itself is core Tauri (`tauri::tray::TrayIconBuilder`), not a plugin.
   branded as the widget and not as "Windows PowerShell".
 - Confirm the alarm does **not** fire for a turn that ends in a tool call, and
   does **not** fire when a subagent finishes.
+- **The idle gate.** Start a background agent, then finish a turn: confirm the
+  alarm does **not** ring while the agent is outstanding — the card stays quiet
+  even though the turn ended. When the agent finishes and the session goes
+  idle, confirm the alarm rings once, and that the card reports the session's
+  final answer rather than the earlier "I will wait for…" message. Repeat with
+  a background *shell command* instead of an agent: confirm the alarm rings as
+  soon as the turn ends, because background commands do not hold it.
 - Hide the widget (tray), then trigger a completion; confirm the chime still
   plays while the card is hidden, and that showing the card from the tray
   acknowledges the alarm.
