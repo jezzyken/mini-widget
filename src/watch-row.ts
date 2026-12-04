@@ -108,6 +108,13 @@ export function watchErrorAfter(event: WatchEvent): string | null {
 }
 
 /**
+ * The alarm's label, with the turn count agreeing in number.
+ */
+function finishedLabel(turns: number): string {
+  return `🔔 ALARM — ${turns} ${turns === 1 ? "turn" : "turns"} finished`;
+}
+
+/**
  * Works out what the watch row shows.
  *
  * The alarm wins over every other watch state: while it rings the row shows
@@ -122,7 +129,7 @@ export function watchRow(
 ): WatchRow {
   if (alarm) {
     return {
-      label: `🔔 ALARM — ${alarm.turns} turns finished`,
+      label: finishedLabel(alarm.turns),
       session: alarm.title ?? view.short_id ?? "session",
       error,
       buttons: ["stop_alarm"],
@@ -174,7 +181,7 @@ export function watchRow(
       // it looks like the real alarm: the session is named and the row
       // pulses.
       return {
-        label: `🔔 ALARM — ${view.turns} turns finished`,
+        label: finishedLabel(view.turns),
         session: view.short_id ?? "session",
         error,
         buttons: ["stop_alarm"],

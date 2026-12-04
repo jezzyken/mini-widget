@@ -82,6 +82,12 @@ test('the alarm names the session when it has no title', () => {
   assert.equal(row.session, 'e7bf25f2')
 })
 
+test('one finished turn is named in the singular', () => {
+  const row = watchRow(view('watching'), alarm(1), null)
+
+  assert.equal(row.label, '🔔 ALARM — 1 turn finished')
+})
+
 test('the safety net looks like the real alarm', () => {
   const row = watchRow(view('alarm'), null, null)
 
